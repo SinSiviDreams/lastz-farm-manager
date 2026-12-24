@@ -1,0 +1,18 @@
+[package]
+name = "farm-manager"
+version.workspace = true
+edition.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+farm-core.workspace = true
+tauri = { version = "2", features = [] }
+
+[features]
+# Serves the interface from inside the exe. `cargo tauri build` sets it; so does `cargo run -p farm-manager`.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

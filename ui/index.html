@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Last Z Farm Manager</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div><h1>Farms</h1><p id="summary"></p></div>
+  <div class="actions">
+    <button id="open-settings">Settings</button>
+    <button id="refresh-all" class="primary">Check all farms</button>
+  </div>
+</header>
+<p id="error" role="alert" hidden></p>
+<main>
+  <section id="list" aria-label="Farms"></section>
+  <aside id="detail" aria-live="polite"></aside>
+</main>
+<dialog id="settings">
+  <form method="dialog">
+    <h2>Settings</h2>
+    <label>LDPlayer program (ldconsole.exe)<input name="ldconsole" required></label>
+    <label>Emulators open at once<input name="max_parallel" type="number" min="1" max="8" required></label>
+    <label>Emulator window while checking
+      <select name="window"><option value="hidden">Hidden</option><option value="minimized">Minimized</option><option value="normal">Normal</option></select></label>
+    <label>Give up on a login after (seconds)<input name="login_timeout_secs" type="number" min="60" max="900" required></label>
+    <label>Warn about no shield above this many resources<input name="exposed_above" type="number" min="0" step="1000000" required></label>
+    <label>Decoder key <small>Read from the game client. Some game updates change it.</small><input name="decoder_key" type="password" autocomplete="off"></label>
+    <div class="actions"><button value="cancel" formnovalidate>Cancel</button><button value="save" class="primary">Save</button></div>
+  </form>
+</dialog>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+[package]
+name = "farm-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+flate2 = "1"
+hmac = "0.12"
+sha2 = "0.10"
+zstd = "0.13"
+rusqlite = { version = "0.32", features = ["bundled"] }
+dirs = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
