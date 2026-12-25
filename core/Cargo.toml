@@ -14,6 +14,10 @@ sha2 = "0.10"
 zstd = "0.13"
 rusqlite = { version = "0.32", features = ["bundled"] }
 dirs = "5"
+png = "0.17"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ureq = { version = "2", features = ["json"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61", features = ["Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Foundation", "Globalization"] }

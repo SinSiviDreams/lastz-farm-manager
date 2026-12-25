@@ -95,6 +95,15 @@ impl LdPlayer {
         bail!("the emulator did not finish starting within 3 minutes")
     }
 
+    /// Turns root on in LDPlayer's settings. The VM must be closed: LDPlayer only applies it at the next start.
+    pub fn enable_root(&self, index: u32) -> Result<()> {
+        self.call(&["modify", "--index", &index.to_string(), "--root", "1"])?;
+        if !self.rooted(index) {
+            bail!("LDPlayer did not accept turning root on. Turn it on in LDPlayer: Settings > Other settings > Root permission.");
+        }
+        Ok(())
+    }
+
     pub fn quit(&self, index: u32) -> Result<()> {
         self.call(&["quit", "--index", &index.to_string()]).map(|_| ())
     }

@@ -9,8 +9,8 @@ planStatus:
   stakeholders: []
   tags: [rust, emulator, last-z]
   created: "2026-12-24"
-  updated: "2026-12-24T21:00:00.000Z"
-  progress: 0
+  updated: "2026-12-25T12:46:00.000Z"
+  progress: 85
 ---
 
 # Last Z Farm Manager
@@ -185,16 +185,22 @@ flowchart LR
   P --> U
 ```
 
-| Crate | Job |
+All of it is modules of one crate, `core`, used by the desktop app (`app`, `ui`) and a command line (`cli`).
+
+| Part | Job |
 |---|---|
 | `emulator` | Trait plus LDPlayer driver (`ldconsole`, bundled `adb`); others can follow |
-| `protocol` | Rust port of the decoder in `lastz-beepboop` (`sfs.py`, `analyze.py`, `protobuf.py`; 850 lines) |
-| `vision` | Template matching at 540×960, small OCR only for confirmation |
-| `state` | Typed farm model, each value with its source and age; SQLite history |
-| `engine` | Planner, scheduler, safety rules, task runner |
+| `net`, `sfs`, `session` | Rust port of the decoder in `lastz-beepboop`; what the server sends, live |
+| `screen`, `ocr` | Windows text recognition and a few colours at 540×960; no template pictures |
+| `base` | Where each building is on the screen, from the server's grid and a model of the camera |
+| `state`, `store` | Typed farm model; SQLite history |
+| `actions` | Safety rules: words on the button, server's answer, limits, diamonds, stop after two failures |
+| `tasks` and one file per group (`marches`, `missions`, `trucks`, `arena`, `shop`, `growth`, `speed`) | What the app does in the game |
+| `manager`, `schedule`, `events` | Which farm when, and the weekly events |
 | `app` | Tauri desktop UI |
 
-**Tested today:** a screenshot takes about 0.3 s, and packets stream live from the VM to this PC. So a tap can be checked
+**Tested on Ern:** a screenshot takes about 0.3 s, and packets stream live from the VM to this PC. A full reading takes about
+65 s from a closed VM. So a tap can be checked
 against the server's reply instead of guessing from pixels. Replies per action still need mapping, one by one.
 
 **Things to design around**
@@ -205,6 +211,28 @@ against the server's reply instead of guessing from pixels. Replies per action s
 - LDPlayer's `adb` and the one on PATH fight each other. Always use LDPlayer's.
 - 11 VMs at 4 GB each is 44 of 64 GB. Start with 3 at once and measure.
 - Game updates move buttons and change messages. Templates and message maps are data files with a self-test.
+
+## Progress
+
+- [x] Read a farm from packets, with no taps (checked live on Ern, 24 December 2026)
+- [x] Waste report, desktop app, history in SQLite
+- [x] Several farms at once (Bellatrix and Ron, 94 s for both)
+- [x] Install game updates from the Play Store when the game asks (checked on Bellatrix, about 2 minutes)
+- [x] Turn root on automatically for a farm that needs it
+- [x] Check the figures against the game screens
+- [x] Scheduled checks, alerts, trends, profiles with limits
+- [x] Daily loop: collect, heal, train, help, gifts, donations, freebies, tasks, mail
+- [x] Income: gathering, radar, bounties, zombies, Furylord, rallies, trucks, arena, recruits, alliance shop
+- [x] Growth: buildings towards a headquarters level, recommended research, speed-ups when they score twice
+- [x] Shield for Saturday
+- [x] Installer
+- [x] Buy missing shields with alliance points, raise and replace them (checked on Ron)
+- [x] Start rallies on zombies (checked on Ron)
+- [ ] Start rallies on the Tyrant (built, needs the next fight to check it)
+- [x] Harvest coordinator
+- [ ] Measure a real harvest
+- [ ] A week unattended on one farm
+- [ ] Try it on the remaining farms
 
 ## Phases
 
@@ -217,9 +245,9 @@ against the server's reply instead of guessing from pixels. Replies per action s
 
 ## Not yet checked
 
-- Sending a gather march, collecting troops and every other *action* screen: I stopped before anything that changes state
-- Mail, account switching, building and hospital screens
-- Whether the main can attack a farm in the same alliance, and exactly what loot is protected
-- Text ids: quest and event names arrive as numbers and need a lookup table
+- The shield going up by schedule on a real Friday evening
+- Rallies on the Tyrant: the screens during the fight have not been seen yet
+- A full day without anybody watching; Discord alerts
+- A real attack by the main account on a farm that was made ready
 
 Screenshots are in `research/screens` and stay out of git, because they show other players' names.

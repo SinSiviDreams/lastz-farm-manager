@@ -3,6 +3,8 @@
 //! Only fields whose meaning was checked against the game's own screens are used here. Everything that can be missing is
 //! an `Option`: "unknown" must never look like "zero".
 
+use crate::growth;
+use crate::items::{self, Bag};
 use crate::sfs::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,6 +21,8 @@ pub struct FarmState {
     pub name: String,
     pub server: Option<i64>,
     pub alliance: Option<String>,
+    /// Where the base is on the map, X and Y.
+    pub place: Option<(i64, i64)>,
     pub hq_level: Option<i64>,
     pub vip_level: Option<i64>,
     pub power: Option<i64>,
@@ -31,19 +35,32 @@ pub struct FarmState {
     pub builders: Option<Slots>,
     pub labs: Option<Slots>,
     pub training: Vec<Training>,
+    /// All troops there are, wounded ones too, and how many the farm may have.
+    pub units: Option<Units>,
     pub marches: Option<Slots>,
+    /// Waiting to be healed; troops already being healed are in `healing`.
     pub wounded: Option<i64>,
+    pub healing: Option<Healing>,
+    /// How much of each protected resource (food, wood, electricity) can't be plundered. Zent is not protected.
+    pub protected: Option<i64>,
     pub radar: Option<Radar>,
     pub trucks_sent: Option<i64>,
     pub trucks_plundered: Option<i64>,
     pub bounties: Option<Bounties>,
     pub donations: Option<Donations>,
+    /// How many of each item there are; only items the app has a use for.
+    pub items: Option<Bag>,
+    /// Highest level of each kind of building.
+    pub levels: growth::Levels,
+    /// How many times faster than usual the farm builds.
+    pub build_speed: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Resources {
     pub zent: Option<i64>,
+    pub food: Option<i64>,
     pub wood: Option<i64>,
     pub electricity: Option<i64>,
     pub steel: Option<i64>,
@@ -67,6 +84,24 @@ pub struct Training {
     /// `None` when the queue is empty.
     pub done_at: Option<i64>,
     pub troops: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Units {
+    pub total: i64,
+    pub cap: i64,
+}
+
+impl Units {
+    pub fn full(&self) -> bool {
+        self.cap > 0 && self.total >= self.cap
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Healing {
+    pub troops: i64,
+    pub done_at: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -104,6 +139,13 @@ pub const WANTED: [&str; 9] = [
 
 const TROOP_QUEUES: [i64; 3] = [1, 8, 9];
 const LAB_QUEUE: i64 = 6;
+const HOSPITAL_QUEUE: i64 = 3;
+/// The builder who can only work on the current season's buildings.
+const SEASON_BUILDER: i64 = 1007;
+/// Entry of the `effect` table with the amount of wood the warehouses protect; food and electricity have the same amount.
+const PROTECTED: &str = "30222";
+/// Entry of the `effect` table with the greatest number of troops the farm may have.
+const UNIT_CAP: &str = "40049";
 const HEADQUARTERS: i64 = 400000;
 
 /// Keeps the newest copy of each message we use, and nothing else.
@@ -117,6 +159,11 @@ impl Collector {
         if let Some(name) = WANTED.iter().find(|w| **w == m.cmd) {
             self.latest.insert(name, m.params);
         }
+    }
+
+    /// A field of the main login message, for working out what the game sends.
+    pub fn login_field(&self, name: &str) -> Option<&Value> {
+        self.latest.get(WANTED[0])?.get(name)
     }
 
     pub fn logged_in(&self) -> bool {
@@ -150,6 +197,7 @@ impl Collector {
                 })?;
                 text(&row["abbr"])
             }),
+            place: int(&main["worldMainPoint"]).filter(|p| *p > 0).map(|p| (p % 1000 - 1, p / 1000)),
             hq_level: buildings.and_then(|b| {
                 b.iter().filter(|b| int(&b["bId"]) == Some(HEADQUARTERS)).filter_map(|b| int(&b["lv"])).max()
             }),
@@ -159,15 +207,25 @@ impl Collector {
             fuel: int(&player["stamina"]),
             resources: Resources {
                 zent: int(&res["money"]),
+                food: int(&res["metal"]), // the game's own name for it
                 wood: int(&res["wood"]),
                 electricity: int(&res["electricity"]),
                 steel: int(&res["steel"]),
             },
             shield_until: int(&main["defend_wall"]["protectEndTime"]),
             reset_at: int(&main["tomorrow"]).map(|t| if t < 100_000_000_000 { t * 1000 } else { t }),
-            builders: main["user_robots"].as_array().zip(buildings).map(|(r, b)| Slots {
-                total: r.len(),
-                busy_until: b.iter().filter_map(|b| int(&b["uT"])).filter(|&t| t > captured_at).collect(),
+            builders: main["user_robots"].as_array().zip(buildings).map(|(r, b)| {
+                // Hired builders stay in the list after their time is up.
+                let mine = |r: &&Value| {
+                    int(&r["robotId"]) != Some(SEASON_BUILDER)
+                        && int(&r["expireTime"]).is_none_or(|t| t == 0 || t > captured_at)
+                };
+                let mine: Vec<_> = r.iter().filter(mine).collect();
+                let finish = |r: &&Value| {
+                    let site = int(&r["occupyUuid"]).filter(|&u| u != 0)?;
+                    int(&b.iter().find(|b| int(&b["uuid"]) == Some(site))?["uT"]).filter(|&t| t > captured_at)
+                };
+                Slots { total: mine.len(), busy_until: mine.iter().filter_map(finish).collect() }
             }),
             labs: queues.map(|q| {
                 let labs: Vec<_> = q.iter().filter(|q| int(&q["type"]) == Some(LAB_QUEUE)).collect();
@@ -177,12 +235,26 @@ impl Collector {
                 }
             }),
             training: queues.map(|q| q.iter().filter_map(training).collect()).unwrap_or_default(),
+            units: units(main),
+            levels: growth::levels(main),
+            build_speed: growth::build_speed(main),
             marches: main["army_formation"].as_array().zip(get("world.get.march.infos")).map(|(f, m)| Slots {
                 total: f.len(),
-                // The end time of a march isn't mapped yet, so 0: out, return time unknown.
-                busy_until: vec![0; list(&m["marchInfos"]).len().min(f.len())],
+                // The list also holds trucks and other players' marches (allies, attackers); ours name one of our
+                // formations.
+                busy_until: list(&m["marchInfos"])
+                    .iter()
+                    .filter(|m| int(&m["ownerFormationUuid"]).is_some_and(|u| f.iter().any(|f| int(&f["uuid"]) == Some(u))))
+                    .map(march_back)
+                    .collect(),
             }),
             wounded: main["hospital"].as_array().map(|h| h.iter().filter_map(|a| int(&a["dead"])).sum()),
+            healing: queues.zip(main["hospital"].as_array()).and_then(|(q, h)| {
+                let done_at = q.iter().filter(|q| int(&q["type"]) == Some(HOSPITAL_QUEUE)).filter_map(|q| int(&q["uT"])).max()?;
+                let troops = h.iter().filter_map(|a| int(&a["heal"])).sum();
+                (done_at > 0 && troops > 0).then_some(Healing { troops, done_at })
+            }),
+            protected: int(&main["effect"][PROTECTED]),
             radar: get("get.detect.info").and_then(|d| d["events"].as_array()).map(|e| {
                 let finished = e.iter().filter(|e| int(&e["state"]) == Some(1)).count();
                 let open = e.iter().filter(|e| int(&e["state"]) == Some(0)).count();
@@ -198,6 +270,7 @@ impl Collector {
                     .filter_map(|m| int(&m["finishTime"]))
                     .collect(),
             }),
+            items: bag(main),
             donations: get("al.science.refreshNum").and_then(|d| {
                 Some(Donations {
                     available: int(&d["useNum"])?,
@@ -207,6 +280,40 @@ impl Collector {
             }),
         })
     }
+}
+
+fn bag(login: &Value) -> Option<Bag> {
+    let mut bag = Bag::new();
+    for i in login["items"].as_array()? {
+        if let (Some(id), Some(n)) = (int(&i["itemId"]).and_then(|i| u32::try_from(i).ok()), int(&i["count"])) {
+            if items::kept(id) {
+                *bag.entry(id).or_default() += n;
+            }
+        }
+    }
+    Some(bag)
+}
+
+pub fn units(login: &Value) -> Option<Units> {
+    let sum = |list: &str, keys: &[&str]| -> Option<i64> {
+        Some(login[list].as_array()?.iter().map(|a| keys.iter().filter_map(|k| int(&a[*k])).sum::<i64>()).sum())
+    };
+    let total = sum("army", &["free", "march", "train"])? + sum("hospital", &["dead", "heal"])?;
+    Some(Units { total, cap: int(&login["effect"][UNIT_CAP])? })
+}
+
+const GATHERING: i64 = 3;
+
+/// When a march is home again, or 0 if that can't be told yet: on the way out, its end time is only the arrival.
+fn march_back(m: &Value) -> i64 {
+    let known = || {
+        let end = int(&m["endTime"]).filter(|_| int(&m["status"]) == Some(GATHERING))?;
+        let (dx, dy) = m["diffPoint"].as_str()?.split_once(';')?;
+        let speed = m["speed"].as_f64().filter(|&s| s > 0.0)?; // tiles per second
+        let tiles = dx.parse::<f64>().ok()?.hypot(dy.parse().ok()?);
+        Some(end + (tiles / speed * 1000.0) as i64)
+    };
+    known().unwrap_or(0)
 }
 
 fn training(q: &Value) -> Option<Training> {
@@ -247,29 +354,46 @@ mod tests {
         c.add(msg("push.init.small", json!({
             "user": {"uid": "42", "name": "Test", "serverId": 1, "gold": 10},
             "playerInfo": {"heroPower": 1, "buildingPower": 2, "sciencePower": 3, "armyPower": 4, "tankPower": 5, "stamina": 7.0},
-            "resource": {"wood": 3, "money": 4},
+            "resource": {"wood": 3, "money": 4, "metal": 5},
+            "effect": {"30222": 5278000.0, "40049": 145.0},
+            "army": [{"id": "107208", "free": 100, "train": 10}, {"id": "107207"}],
+            "items": [{"itemId": "200201", "count": 3}, {"itemId": "200201", "count": 1}, {"itemId": "210508", "count": 9}],
+            "hospital": [{"dead": 2, "heal": 30}, {"dead": 0, "heal": 1}],
             "tomorrow": 1_000_000_100,
-            "user_robots": [{}, {}, {}],
-            "building_new": [{"bId": 400000, "lv": 9, "uT": now + 5}, {"bId": 1, "lv": 2, "uT": now - 5}, {"bId": 2, "lv": 1}],
+            // Busy, idle (its last job is over), hired until yesterday, and season only.
+            "user_robots": [
+                {"robotId": 1001, "expireTime": 0, "occupyUuid": 71}, {"robotId": 1003, "expireTime": 0, "occupyUuid": 72},
+                {"robotId": 1002, "expireTime": now - 9, "occupyUuid": 73}, {"robotId": 1007, "expireTime": 0, "occupyUuid": 0}],
+            "building_new": [
+                {"uuid": 71, "bId": 400000, "lv": 9, "uT": now + 5}, {"uuid": 72, "bId": 1, "lv": 2, "uT": now - 5}, {"uuid": 73, "bId": 2, "lv": 1}],
             "queue_new": [
+                {"type": 3, "uT": now + 50, "itemObj": {}},
                 {"type": 1, "uT": now - 10, "itemObj": {"itemId": "107007;145;0"}},
                 {"type": 8, "itemObj": {}}, {"type": 6, "itemObj": {}}, {"type": 46, "itemObj": {}}],
-            "army_formation": [{}, {}],
+            "army_formation": [{"uuid": 11}, {"uuid": 12}],
         })));
         assert!(c.logged_in() && !c.complete());
         assert_eq!(c.latest.len(), 1, "unwanted messages must not be kept");
         c.add(msg("get.detect.info", json!({"events": [{"state": 1}, {"state": 0}, {"state": 1}]})));
         c.add(msg("al.rank", json!({"allianceId": "x"})));
         c.add(msg("alliance.rank", json!({"allianceRanking": [{"allianceId": "y", "abbr": "NO"}, {"allianceId": "x", "abbr": "AVD"}]})));
+        assert_eq!(c.state(now).unwrap().marches, None, "not sent, so unknown rather than zero");
+        // One of ours, an ally's, and a truck.
+        c.add(msg("world.get.march.infos", json!({"marchInfos": [{"ownerFormationUuid": 12, "status": 3, "endTime": now + 1000, "speed": 0.5, "diffPoint": "3;-4"}, {"ownerFormationUuid": 99}, {"type": 15}]})));
         let s = c.state(now).unwrap();
+        assert_eq!(s.marches, Some(Slots { total: 2, busy_until: vec![now + 11_000] }));
         assert_eq!((s.name.as_str(), s.power, s.hq_level, s.fuel), ("Test", Some(15), Some(9), Some(7)));
         assert_eq!(s.alliance.as_deref(), Some("AVD"));
         assert_eq!(s.reset_at, Some(1_000_000_100_000));
-        assert_eq!(s.builders.as_ref().map(|b| (b.idle(now), b.idle(now + 6))), Some((2, 3)));
+        assert_eq!(s.builders.as_ref().map(|b| (b.idle(now), b.idle(now + 6))), Some((1, 2)));
+        assert_eq!((s.wounded, s.healing.as_ref().map(|h| (h.troops, h.done_at))), (Some(2), Some((31, now + 50))));
+        assert_eq!((s.resources.food, s.protected), (Some(5), Some(5_278_000)));
+        assert_eq!(s.units, Some(Units { total: 143, cap: 145 }));
+        assert_eq!(s.items, Some([(200_201, 4)].into()));
         assert_eq!(s.labs.as_ref().map(|l| l.idle(now)), Some(1));
         assert_eq!(s.training, [Training { done_at: Some(now - 10), troops: 145 }, Training { done_at: None, troops: 0 }]);
         assert_eq!(s.radar, Some(Radar { finished: 2, open: 1 }));
         // Not sent, so unknown rather than zero.
-        assert_eq!((s.trucks_sent, s.resources.electricity, s.marches), (None, None, None));
+        assert_eq!((s.trucks_sent, s.resources.electricity), (None, None));
     }
 }

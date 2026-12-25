@@ -7,30 +7,89 @@
 </head>
 <body>
 <header>
-  <div><h1>Farms</h1><p id="summary"></p></div>
+  <div><nav aria-label="Pages"><button id="tab-farms" aria-current="page">Farms</button><button id="tab-harvest">Harvest</button><button id="tab-events">Events</button><button id="tab-trends">Trends</button><button id="tab-profiles">Profiles</button></nav><p id="summary"></p></div>
   <div class="actions">
+    <button id="pause" hidden>Pause</button>
     <button id="open-settings">Settings</button>
     <button id="refresh-all" class="primary">Check all farms</button>
   </div>
 </header>
 <p id="error" role="alert" hidden></p>
-<main>
+<main id="farms">
   <section id="list" aria-label="Farms"></section>
   <aside id="detail" aria-live="polite"></aside>
 </main>
+<section id="harvest" hidden aria-label="Harvest">
+  <p class="dim">You attack the farms with your main account. "Get ready" collects what the base produced and sends the troops out, then leaves the farm alone for up to two hours. After your attack, "Measure" shows what you took.</p>
+  <form id="harvest-options" class="filters">
+    <label>Main account's alliance <input name="alliance" size="6" placeholder="Tag"></label>
+    <label>Not worth it below <input name="minimum" type="number" min="0" step="1000000"></label>
+    <button>Save</button>
+  </form>
+  <div id="harvest-tables"></div>
+</section>
+<section id="events" hidden aria-label="Events"></section>
+<section id="trends" hidden aria-label="Trends">
+  <div class="filters">
+    <select id="trend-range" aria-label="Period"><option value="7">Last 7 days</option><option value="30">Last 30 days</option><option value="0">All</option></select>
+    <select id="trend-farm" aria-label="Farm"></select>
+    <button id="trend-table">Show as table</button>
+  </div>
+  <p id="trend-note" class="dim"></p>
+  <div id="charts"></div>
+</section>
+<section id="profiles" hidden aria-label="Profiles">
+  <p class="dim">A profile says what the app may do by itself. It applies to every farm that uses it; a farm can differ in single points.</p>
+  <div class="filters">
+    <select id="profile-pick" aria-label="Profile"></select>
+    <button id="profile-copy">Copy</button>
+    <button id="profile-delete">Delete</button>
+  </div>
+  <form id="profile-form"></form>
+</section>
+<dialog id="farm-options">
+  <form method="dialog">
+    <h2></h2>
+    <p class="dim">Tick a line to give this farm its own setting. Everything else follows the profile.</p>
+    <div class="editor"></div>
+    <p class="formerror" role="alert"></p>
+    <div class="actions"><button value="cancel" formnovalidate>Cancel</button><button value="save" class="primary">Save</button></div>
+  </form>
+</dialog>
 <dialog id="settings">
   <form method="dialog">
     <h2>Settings</h2>
+    <h3>Automatic checks</h3>
+    <label class="check"><input name="schedule.on" type="checkbox"> Check farms by themselves</label>
+    <label>Hours between checks <small>0 = only at the times below</small><input name="schedule.every_hours" type="number" min="0" max="168" required></label>
+    <label>Also at these times <small>Game time, separated by commas. <span id="reset-hint"></span></small><input name="schedule.game_times" placeholder="00:10, 12:00"></label>
+    <div class="pair"><label>Quiet from<input name="schedule.quiet_from" type="time" required></label><label>Quiet until<input name="schedule.quiet_to" type="time" required></label></div>
+    <small>Your time. No automatic checks or alerts in between; the same time twice turns this off.</small>
+    <label class="check"><input id="autostart" type="checkbox"> Start with Windows, in the tray</label>
+    <h3>Alerts</h3>
+    <label class="check"><input name="alerts.windows" type="checkbox"> Windows notifications</label>
+    <label>Discord webhook <small>Empty = off. Sends farm names and what they need to that channel.</small><input name="alerts.discord_webhook" type="password" autocomplete="off"></label>
+    <fieldset id="alert-kinds"><legend>Tell me about</legend></fieldset>
+    <button type="button" id="test-alert">Send a test alert</button> <small>Uses the saved settings.</small>
+    <h3>Emulators</h3>
     <label>LDPlayer program (ldconsole.exe)<input name="ldconsole" required></label>
     <label>Emulators open at once<input name="max_parallel" type="number" min="1" max="8" required></label>
     <label>Emulator window while checking
       <select name="window"><option value="hidden">Hidden</option><option value="minimized">Minimized</option><option value="normal">Normal</option></select></label>
     <label>Give up on a login after (seconds)<input name="login_timeout_secs" type="number" min="60" max="900" required></label>
+    <label class="check"><input name="auto_root" type="checkbox"> Turn on root for farms that need it</label>
+    <label class="check"><input name="auto_update" type="checkbox"> Update Last Z from the Play Store when it asks</label>
     <label>Warn about no shield above this many resources<input name="exposed_above" type="number" min="0" step="1000000" required></label>
-    <label>Decoder key <small>Read from the game client. Some game updates change it.</small><input name="decoder_key" type="password" autocomplete="off"></label>
+    <label>Decoder key <small>Read from the game by itself when needed.</small><input name="decoder_key" type="password" autocomplete="off"></label>
+    <p class="formerror" role="alert"></p>
     <div class="actions"><button value="cancel" formnovalidate>Cancel</button><button value="save" class="primary">Save</button></div>
   </form>
 </dialog>
+
 <script src="app.js"></script>
+<script src="charts.js"></script>
+<script src="profiles.js"></script>
+<script src="events.js"></script>
+<script src="harvest.js"></script>
 </body>
 </html>

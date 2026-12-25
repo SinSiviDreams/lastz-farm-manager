@@ -76,6 +76,29 @@ impl Device {
         self.shell(&format!("am start -n {PACKAGE}/{ACTIVITY}")).map(|_| ())
     }
 
+    pub fn tap(&self, x: i32, y: i32) -> Result<()> {
+        self.shell(&format!("input tap {x} {y}")).map(|_| ())
+    }
+
+    pub fn back(&self) -> Result<()> {
+        self.shell("input keyevent 4").map(|_| ())
+    }
+
+    pub fn swipe(&self, from: (i32, i32), to: (i32, i32), ms: u32) -> Result<()> {
+        self.shell(&format!("input swipe {} {} {} {} {ms}", from.0, from.1, to.0, to.1)).map(|_| ())
+    }
+
+    /// Installed version number; it goes up with every Play Store update.
+    pub fn game_version(&self) -> Option<i64> {
+        let s = self.shell(&format!("dumpsys package {PACKAGE} | grep -m1 versionCode=")).ok()?;
+        s.split_once("versionCode=")?.1.split_whitespace().next()?.parse().ok()
+    }
+
+    /// Raw output of a command, for files of up to some tens of megabytes.
+    pub fn read_file(&self, cmd: &str) -> Result<Vec<u8>> {
+        Ok(self.exec(&["exec-out", cmd], Duration::from_secs(60))?.stdout)
+    }
+
     pub fn screenshot_png(&self) -> Result<Vec<u8>> {
         let o = self.exec(&["exec-out", "screencap", "-p"], Duration::from_secs(20))?;
         if !o.stdout.starts_with(b"\x89PNG") {
@@ -91,7 +114,9 @@ impl Device {
             "echo $$ > {PID_FILE}; exec tcpdump -i any -s 0 -U -w - tcp portrange 8101-12000 2>/dev/null"
         );
         let child = command(&self.adb)
-            .args(["-s", &self.serial, "exec-out", &format!("su -c '{script}'")])
+            // The outer `cat` matters: without a pipe, LDPlayer's `su` writes to a terminal, which turns every
+            // 0x0A byte into 0x0D 0x0A and corrupts the packets.
+            .args(["-s", &self.serial, "exec-out", &format!("su -c '{script}' | cat")])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

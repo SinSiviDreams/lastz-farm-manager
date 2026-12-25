@@ -2,13 +2,12 @@
 
 use crate::adb::Device;
 use crate::emulator::LdPlayer;
-use crate::net::Decoder;
+use crate::session::Session;
+use crate::{client_key, ocr, play_store};
 use crate::settings::{data_dir, Settings};
-use crate::state::{Collector, FarmState};
+use crate::state::FarmState;
 use crate::now_ms;
 use anyhow::{anyhow, bail, Result};
-use std::io::Read;
-use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -16,6 +15,8 @@ pub struct Options {
     /// Restart the game even if it is already open, which interrupts whoever is playing.
     pub takeover: bool,
     pub keep_open: bool,
+    /// Leave a VM alone if it is open at all: whoever opened it is about to use it.
+    pub only_if_closed: bool,
 }
 
 /// The game was already open. Not an error to alarm about: somebody may be playing.
@@ -29,20 +30,53 @@ impl std::fmt::Display for InUse {
 }
 impl std::error::Error for InUse {}
 
+/// The game's servers are closed for now. Worth trying again later, and not a fault.
+#[derive(Debug)]
+pub struct Maintenance;
+
+impl std::fmt::Display for Maintenance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Last Z is under maintenance.")
+    }
+}
+impl std::error::Error for Maintenance {}
+
+pub struct Reading {
+    pub state: FarmState,
+    /// Set when the game had a new decoder key; it belongs in the settings.
+    pub new_key: Option<String>,
+}
+
+/// What to do in the game once it is logged in. Returns whether anything changed, in which case the farm is read again.
+pub type Work<'w> = &'w mut dyn FnMut(&mut Session, &FarmState) -> Result<bool>;
+
+/// For when there is nothing to do but read.
+pub fn only_read(_: &mut Session, _: &FarmState) -> Result<bool> {
+    Ok(false)
+}
+
 pub fn refresh(
     index: u32,
     cfg: &Settings,
     opt: Options,
     progress: &dyn Fn(&str),
     cancelled: &dyn Fn() -> bool,
-) -> Result<FarmState> {
+    work: Work,
+) -> Result<Reading> {
     let ld = LdPlayer::new(&cfg.ldconsole);
     let before = ld.get(index)?;
-    if !before.rooted {
-        bail!("Root is off for this VM, so its game data can't be read. Turn it on in LDPlayer: Settings > Other settings > Root permission.");
+    if before.running && opt.only_if_closed {
+        return Err(InUse.into());
     }
-    if cfg.decoder_key.trim().is_empty() {
-        bail!("The decoder key is missing. Add it in Settings.");
+    if !before.rooted {
+        if !cfg.auto_root {
+            bail!("Root is off for this VM, so its game data can't be read. Allow the app to turn it on in Settings.");
+        }
+        if before.running {
+            bail!("Root is off for this VM and it is open now. Close it, then check again: root is turned on at the next start.");
+        }
+        progress("Turning on root");
+        ld.enable_root(index)?;
     }
     // From here on the VM is ours to close if we were the ones who started it.
     let _quit = Quit { ld: &ld, index, active: !before.running && !opt.keep_open };
@@ -61,81 +95,172 @@ pub fn refresh(
         return Err(InUse.into());
     }
 
-    let result = login(&dev, cfg, progress, cancelled);
+    let result = read(&dev, index, cfg, progress, cancelled, work);
     if before.running && !was_open && !opt.keep_open {
         let _ = dev.stop_game(); // leave a VM that was already on the way we found it
     }
-    result.map_err(|e| {
-        if cancelled() {
-            return anyhow!("cancelled");
-        }
-        match save_screenshot(&dev, index) {
-            Ok(path) => anyhow!("{e} Screenshot: {path}"),
-            Err(_) => e,
-        }
-    })
+    result.map_err(|e| if cancelled() { anyhow!("cancelled") } else { e })
 }
 
-fn login(dev: &Device, cfg: &Settings, progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bool) -> Result<FarmState> {
-    dev.stop_game()?;
-    let mut stream = dev.stream_packets()?;
-    let mut pipe = stream.child.stdout.take().expect("piped");
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let mut buf = vec![0u8; 1 << 16];
-        while let Ok(n) = pipe.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
+/// How long the first start after an update may take: the game then downloads more files itself.
+const AFTER_UPDATE: Duration = Duration::from_secs(20 * 60);
 
-    let mut decoder = Decoder::new(&cfg.decoder_key);
-    let mut seen = Collector::default();
-    // tcpdump announces itself with a file header; only then is it safe to start the game without missing the login.
-    let first = rx
-        .recv_timeout(Duration::from_secs(15))
-        .map_err(|_| anyhow!("Could not listen to the game's traffic (tcpdump did not start)."))?;
-    decoder.feed(&first)?;
-
+fn read(
+    dev: &Device,
+    index: u32,
+    cfg: &Settings,
+    progress: &dyn Fn(&str),
+    cancelled: &dyn Fn() -> bool,
+    work: Work,
+) -> Result<Reading> {
+    // Shows what was on screen when it went wrong.
+    let with_screenshot = |e: anyhow::Error| match save_screenshot(dev, index) {
+        Ok(path) if !cancelled() => anyhow!("{e:#} Screenshot: {path}"),
+        _ => e,
+    };
+    let mut key = cfg.decoder_key.trim().to_string();
+    let mut new_key = None;
+    if key.is_empty() {
+        progress("Reading the decoder key from the game");
+        key = client_key::from_device(dev)?;
+        new_key = Some(key.clone());
+    }
+    let mut before_work = None;
     progress("Logging in");
-    dev.start_game()?;
-    let deadline = Instant::now() + Duration::from_secs(cfg.login_timeout_secs);
+    let mut limit = Duration::from_secs(cfg.login_timeout_secs);
+    let mut updated = false;
+    loop {
+        let why = match login(dev, &key, limit, progress, cancelled).map_err(with_screenshot)? {
+            Login::Done(state, mut session) => {
+                if before_work.is_none() && work(&mut session, &state)? {
+                    // Only a fresh login shows for certain what the actions changed.
+                    before_work = Some(state);
+                    progress("Checking the result");
+                    continue;
+                }
+                return Ok(Reading { state: *state, new_key });
+            }
+            // The farm was read and worked on; not getting in again is no reason to throw that away.
+            _ if before_work.is_some() => {
+                let state = *before_work.expect("checked");
+                return Ok(Reading { state, new_key });
+            }
+            Login::Maintenance => return Err(Maintenance.into()),
+            Login::Unreadable(e) => {
+                // A game update may have changed the key. The game itself knows the new one.
+                let found = client_key::from_device(dev)?;
+                if found == key {
+                    return Err(with_screenshot(anyhow!("The game answered, but its messages could not be read: {e}.")));
+                }
+                progress("The decoder key changed; logging in again");
+                key = found.clone();
+                new_key = Some(found);
+                continue;
+            }
+            Login::WantsUpdate if updated => {
+                return Err(with_screenshot(anyhow!("The game was updated but still asks for an update.")));
+            }
+            Login::WantsUpdate => anyhow!("The game asks for an update."),
+            Login::TimedOut if updated => {
+                return Err(with_screenshot(anyhow!("The game was updated but did not log in within 20 minutes.")));
+            }
+            // An update that can't be skipped may look different, so the Play Store is asked in this case too.
+            Login::TimedOut => anyhow!(
+                "The game did not log in within {} seconds. It may be under maintenance or need an update.",
+                cfg.login_timeout_secs
+            ),
+        };
+        let why = with_screenshot(why); // before the Play Store covers the game
+        if !cfg.auto_update {
+            return Err(why);
+        }
+        match play_store::update(dev, progress, cancelled) {
+            Ok(true) => {}
+            Ok(false) => return Err(why.context("The Play Store has no newer version yet.")),
+            Err(e) => return Err(with_screenshot(e.context("The Play Store update did not work"))),
+        }
+        progress("Starting the updated game");
+        updated = true;
+        limit = AFTER_UPDATE;
+    }
+}
+
+enum Login<'a> {
+    Done(Box<FarmState>, Box<Session<'a>>),
+    /// The game says there is a new version.
+    WantsUpdate,
+    /// The game says its servers are closed.
+    Maintenance,
+    /// Messages arrive but don't decode.
+    Unreadable(String),
+    TimedOut,
+}
+
+/// What the text on the screen says about why there is no login. Only the middle counts, where pop-ups are: the bottom
+/// shows gameplay tips, which can mention anything.
+fn trouble(lines: &[ocr::Line]) -> Option<Login<'static>> {
+    let text: Vec<String> = lines.iter().filter(|l| (250..780).contains(&l.y)).map(|l| l.text.to_lowercase()).collect();
+    let text = text.join(" ");
+    if text.contains("maintenance") {
+        Some(Login::Maintenance)
+    } else if text.contains("new version") || (text.contains("version") && text.contains("update")) {
+        Some(Login::WantsUpdate)
+    } else {
+        None
+    }
+}
+
+fn login<'a>(
+    dev: &'a Device,
+    key: &str,
+    limit: Duration,
+    progress: &dyn Fn(&str),
+    cancelled: &'a dyn Fn() -> bool,
+) -> Result<Login<'a>> {
+    let mut s = Session::start(dev, key, cancelled)?;
+    let deadline = Instant::now() + limit;
+    let mut next_look = Instant::now() + Duration::from_secs(20);
     let mut logged_in: Option<Instant> = None;
     loop {
-        if cancelled() {
-            bail!("cancelled");
-        }
-        match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(bytes) => decoder.feed(&bytes)?.into_iter().for_each(|m| seen.add(m)),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => bail!("The connection to the emulator was lost."),
-        }
-        if seen.logged_in() && logged_in.is_none() {
+        s.listen(Duration::from_millis(500))?;
+        if s.seen.logged_in() && logged_in.is_none() {
             progress("Reading");
             logged_in = Some(Instant::now());
         }
         // Not every account gets every message (no alliance, low level), so don't wait for all of them forever.
-        if seen.complete() || logged_in.is_some_and(|t| t.elapsed() > Duration::from_secs(25)) {
-            return seen.state(now_ms()).ok_or_else(|| anyhow!("The login data could not be understood."));
+        if s.seen.complete() || logged_in.is_some_and(|t| t.elapsed() > Duration::from_secs(25)) {
+            let state = s.seen.state(now_ms()).ok_or_else(|| anyhow!("The login data could not be understood."))?;
+            return Ok(Login::Done(Box::new(state), Box::new(s)));
+        }
+        if logged_in.is_none() && Instant::now() > next_look {
+            if let Some(e) = s.decoder.last_error.as_ref().filter(|_| s.decoder.failed > 3) {
+                return Ok(Login::Unreadable(e.clone()));
+            }
+            // Without text recognition a pop-up is not seen; the time limit still applies.
+            if let Some(found) = dev.screenshot_png().and_then(|png| ocr::read(&png)).ok().and_then(|l| trouble(&l)) {
+                return Ok(found);
+            }
+            next_look = Instant::now() + Duration::from_secs(10);
         }
         if Instant::now() > deadline {
-            match &decoder.last_error {
-                Some(e) if decoder.failed > 0 => bail!("The game answered, but its messages could not be read: {e}."),
-                _ => bail!(
-                    "The game did not log in within {} seconds. It may need an update or be under maintenance.",
-                    cfg.login_timeout_secs
-                ),
-            }
+            return Ok(match &s.decoder.last_error {
+                Some(e) if s.decoder.failed > 0 => Login::Unreadable(e.clone()),
+                _ => Login::TimedOut,
+            });
         }
     }
 }
 
 fn save_screenshot(dev: &Device, index: u32) -> Result<String> {
+    save_picture(&format!("vm{index}"), &dev.screenshot_png()?)
+}
+
+/// Keeps one picture per name: the last failure is the useful one.
+pub fn save_picture(name: &str, png: &[u8]) -> Result<String> {
     let dir = data_dir()?.join("failures");
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("vm{index}.png")); // one per VM: the last failure is the useful one
-    std::fs::write(&path, dev.screenshot_png()?)?;
+    let path = dir.join(format!("{name}.png"));
+    std::fs::write(&path, png)?;
     Ok(path.display().to_string())
 }
 
@@ -149,6 +274,41 @@ impl Drop for Quit<'_> {
     fn drop(&mut self) {
         if self.active {
             let _ = self.ld.quit(self.index);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn says(lines: &[(i32, &str)]) -> &'static str {
+        let l: Vec<_> = lines.iter().map(|(y, t)| ocr::Line { text: t.to_string(), x: 0, y: *y, w: 9, h: 9 }).collect();
+        match trouble(&l) {
+            Some(Login::WantsUpdate) => "update",
+            Some(Login::Maintenance) => "maintenance",
+            _ => "nothing",
+        }
+    }
+
+    #[test]
+    fn reads_popups_but_not_tips() {
+        assert_eq!(says(&[(438, "A new version detected. Visiting Google Play"), (457, "to update the game is recommended.")]), "update");
+        assert_eq!(says(&[(430, "Server under maintenance. Please"), (450, "log in later.")]), "maintenance");
+        assert_eq!(says(&[(916, "Tip: maintenance of your walls matters"), (859, "Loading...")]), "nothing");
+        assert_eq!(says(&[(440, "Update your buildings")]), "nothing");
+    }
+
+    /// Real screenshots stay out of git (they show other players), so this only runs where they exist.
+    #[test]
+    fn matches_real_screens() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../research/screens");
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = f.file_name().into_string().unwrap();
+            if name.starts_with("vm") || name.contains("_live") || name.starts_with(['1', '2', '3']) {
+                let lines = ocr::read(&std::fs::read(f.path()).unwrap()).unwrap();
+                assert_eq!(matches!(trouble(&lines), Some(Login::WantsUpdate)), name.starts_with("vm"), "{name}");
+            }
         }
     }
 }
