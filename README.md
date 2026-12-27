@@ -228,7 +228,7 @@ you set a Discord webhook: alerts then contain farm names and what they need.
 | Root is on in LDPlayer's settings but not active | Restart the emulator |
 | Being played | The game is already open. Close it, or press **Restart the game and check** |
 | The game did not log in | Open the emulator and look for a pop-up, or raise the time limit in Settings |
-| The Play Store page could not be read | Sign in to Google Play on that emulator |
+| The Play Store page could not be read | Sign in to Google Play on that emulator. LDPlayer's top-up offers are closed by the app itself |
 | The messages could not be read | Clear the decoder key in Settings; the app then reads it from the game again |
 | Actions stopped | Read the reason on the farm's page, look at the game, then press **Allow actions again** |
 | Emulator connection problems | Another program may be using a different version of `adb`. The app needs LDPlayer's own |

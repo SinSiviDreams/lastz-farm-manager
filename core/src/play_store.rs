@@ -37,6 +37,7 @@ pub fn update(dev: &Device, progress: &dyn Fn(&str), cancelled: &dyn Fn() -> boo
             std::thread::sleep(Duration::from_millis(500));
         }
         let updated = before.zip(dev.game_version()).is_some_and(|(a, b)| b > a);
+        dev.close_ads(); // the page can't be read, or its button pressed, through one
         // The old file must not be read again if a new dump fails.
         let xml = dev.shell(&format!("rm -f {DUMP}; uiautomator dump {DUMP} >/dev/null 2>&1; cat {DUMP}; rm -f {DUMP}"));
         let page = read_page(&xml.unwrap_or_default());

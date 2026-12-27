@@ -236,6 +236,7 @@ fn login<'a>(
             if let Some(e) = s.decoder.last_error.as_ref().filter(|_| s.decoder.failed > 3) {
                 return Ok(Login::Unreadable(e.clone()));
             }
+            dev.close_ads();
             // Without text recognition a pop-up is not seen; the time limit still applies.
             if let Some(found) = dev.screenshot_png().and_then(|png| ocr::read(&png)).ok().and_then(|l| trouble(&l)) {
                 return Ok(found);

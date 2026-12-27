@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 pub const PACKAGE: &str = "com.readygo.barrel.gp";
 const ACTIVITY: &str = "com.im30.aps.debug.UnityPlayerActivityCustom";
+/// LDPlayer's own store app, which now and then covers the whole screen with a top-up offer after a game was started.
+const AD_PACKAGE: &str = "com.android.ld.appstore";
 
 pub struct Device {
     adb: PathBuf,
@@ -88,6 +90,19 @@ impl Device {
         self.shell(&format!("input swipe {} {} {} {} {ms}", from.0, from.1, to.0, to.1)).map(|_| ())
     }
 
+    /// Clears LDPlayer's advertising off the screen and leaves the app under it as it was. Returns whether there was any.
+    ///
+    /// The app that shows it is stopped, so nothing in the offer is ever tapped. Stopping it beforehand does not help:
+    /// LDPlayer wakes it at every start of a game, and the offer comes some seconds later, even over another app.
+    pub fn close_ads(&self) -> bool {
+        let found = self.shell("dumpsys window windows | grep -E ' package=|isVisible='").is_ok_and(|s| shows_ad(&s));
+        if found {
+            let _ = self.shell(&format!("am force-stop {AD_PACKAGE}"));
+            std::thread::sleep(Duration::from_millis(500)); // until it has faded out
+        }
+        found
+    }
+
     /// Installed version number; it goes up with every Play Store update.
     pub fn game_version(&self) -> Option<i64> {
         let s = self.shell(&format!("dumpsys package {PACKAGE} | grep -m1 versionCode=")).ok()?;
@@ -151,6 +166,19 @@ fn online(devices: &str, serial: &str) -> bool {
     })
 }
 
+/// Whether a window of the advertising app is showing. Each window has a line with its owner, then one with its visibility.
+fn shows_ad(windows: &str) -> bool {
+    let mut ad = false;
+    for word in windows.split_whitespace() {
+        if let Some(owner) = word.strip_prefix("package=") {
+            ad = owner == AD_PACKAGE;
+        } else if ad && word == "isVisible=true" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Started with no pipes attached: a server started by a piped command inherits the pipe and never lets go of it.
 fn start_server(adb: &PathBuf) {
     if let Ok(mut c) = command(adb)
@@ -168,5 +196,22 @@ fn start_server(adb: &PathBuf) {
             std::thread::sleep(Duration::from_millis(50));
         }
         let _ = c.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sees_ads_over_other_apps() {
+        let window = |package: &str, visible: bool| {
+            format!("    mOwnerUid=10029 showForAllUsers=false package={package} appop=NONE\n    isVisible={visible}\n")
+        };
+        let store = window("com.android.vending", true);
+        assert!(shows_ad(&(window(AD_PACKAGE, true) + &store)));
+        assert!(!shows_ad(&(window(AD_PACKAGE, false) + &store)), "open in the background, covering nothing");
+        assert!(!shows_ad(&(store + &window("com.ldmnq.launcher3", true))));
+        assert!(!shows_ad(""));
     }
 }

@@ -161,6 +161,7 @@ impl Game<'_, '_> {
 
     pub fn look(&mut self) -> Result<Shot> {
         self.s.listen(Duration::ZERO)?;
+        self.s.dev.close_ads();
         Shot::new(self.s.dev.screenshot_png()?)
     }
 
