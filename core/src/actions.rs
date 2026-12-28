@@ -670,16 +670,23 @@ pub fn run(
             Err(e) => (Outcome::Failed, all(Some(format!("{e:#}")))),
         };
         changed |= !done.is_empty();
-        let picture = match (outcome, g.s.dev.screenshot_png()) {
-            (Outcome::Failed, Ok(png)) => crate::refresh::save_picture(&format!("vm{vm}-{}", task.key()), &png).ok(),
-            _ => None,
-        };
+        let (mut picture, mut gone) = (None, false);
+        if outcome == Outcome::Failed {
+            match g.s.dev.screenshot_png() {
+                Ok(png) => picture = crate::refresh::save_picture(&format!("vm{vm}-{}", task.key()), &png).ok(),
+                Err(_) => gone = true,
+            }
+        }
         let spent = std::mem::take(&mut g.spent);
         store.save_note(&Tally::name(vm), &tally)?;
         store.log(&Entry { vm, at: now_ms(), task, outcome, text: text.clone(), spent, picture })?;
         if let Some(e) = result.as_ref().err().filter(|e| e.is::<Alarm>()) {
             store.stop(vm, Some(&e.to_string()))?;
             break;
+        }
+        if gone {
+            // Closed by hand, for example. That says nothing about the tasks, so it does not count against the farm.
+            bail!("The connection to the emulator was lost while the app was busy with: {}.", task.title());
         }
         failures = if outcome == Outcome::Failed { failures + 1 } else { 0 };
         if failures == 2 {

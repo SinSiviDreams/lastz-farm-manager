@@ -195,6 +195,58 @@ impl Shot {
         found
     }
 
+    /// Centres of the chests on the radar: finished missions, each with a red dot at its top right.
+    pub fn radar_chests(&self, a: Area) -> Vec<(i32, i32)> {
+        let red = |x, y| {
+            let (r, g, b) = self.colour(x, y);
+            r > 170 && g < 92 && b < 92
+        };
+        let dot = |x: i32, y: i32| {
+            let near = [(0, 0), (4, 0), (-4, 0), (0, 4), (0, -4), (3, 3), (-3, 3), (3, -3), (-3, -3)];
+            near.iter().all(|d| red(x + d.0, y + d.1)) && ![(13, 0), (0, -13), (10, -10)].iter().any(|d| red(x + d.0, y + d.1))
+        };
+        let mut found: Vec<(i32, i32)> = Vec::new();
+        for y in a.1..a.1 + a.3 {
+            for x in a.0..a.0 + a.2 {
+                let chest = (x - 21, y + 20);
+                if dot(x, y) && found.iter().all(|f| (f.0 - chest.0).abs() > 16 || (f.1 - chest.1).abs() > 16) {
+                    found.push(chest);
+                }
+            }
+        }
+        found
+    }
+
+    /// The button with a truck in the column at the left. Its place depends on which others are there: that of the arena
+    /// and that of the bounties come and go.
+    pub fn truck_button(&self) -> Option<(i32, i32)> {
+        // What is white of it, every other pixel. The scenery behind changes, the button does not.
+        const ICON: [&str; 9] = [
+            ".......#########.",
+            "#####.#########..",
+            "#...#.#########..",
+            "..###.#########..",
+            "#####.#########..",
+            "#####.#########..",
+            ".##.#.###.##.#...",
+            "...#.###.#..#....",
+            ".###.....####....",
+        ];
+        let white = |x, y| {
+            let (r, g, b) = self.colour(x, y);
+            r.min(g).min(b) > 170
+        };
+        let wrong = |y: i32| -> usize {
+            let row = |(j, line): (usize, &&str)| {
+                let at = move |i: usize| (30 - 14 + 2 * i as i32, y - 8 + 2 * j as i32);
+                line.bytes().enumerate().filter(|&(i, c)| white(at(i).0, at(i).1) != (c == b'#')).count()
+            };
+            ICON.iter().enumerate().map(row).sum()
+        };
+        let (off, y) = (420..780).map(|y| (wrong(y), y)).min()?;
+        (off <= 20).then_some((30, y))
+    }
+
     /// Centres of the blue square pins with a player's face: allies who ask for help on the radar.
     pub fn ally_pins(&self, a: Area) -> Vec<(i32, i32)> {
         let blue = |x, y| {
@@ -498,6 +550,13 @@ mod tests {
             assert!(duel.says("Total Score") && !duel.says("Today's Theme"));
             assert_eq!(shot("fail_vm5-rallies").unwrap().place(), Place::Other("Conflict Intel".into()));
             assert!(shot("fail_vm5-research").unwrap().find("Complete", (300, 290, 185, 130)).is_some());
+        }
+        if let Some(radar) = shot("fail_vm3-radar") {
+            let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() < 8 && (a.1 - b.1).abs() < 8;
+            let chests = radar.radar_chests((85, 200, 370, 420));
+            assert!(chests.len() == 3 && [(369, 360), (322, 497), (396, 519)].iter().all(|c| chests.iter().any(|f| near(*c, *f))), "{chests:?}");
+            let trucks = |n: &str| shot(n).unwrap().truck_button().map(|b| b.1);
+            assert_eq!([trucks("fail_vm3-arena"), trucks("fail_vm5-collect"), trucks("r_03"), trucks("fail_vm5-gather"), trucks("36_al_help")], [Some(657), Some(597), Some(597), Some(657), None]);
         }
         for none in ["36_al_help", "26_world", "r_08", "r_11", "24_vip", "q_02"] {
             assert_eq!(shot(none).unwrap().close_button(), None, "{none}");

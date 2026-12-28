@@ -4,6 +4,7 @@ use crate::process::{command, run};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,11 +76,48 @@ impl LdPlayer {
 
     /// Starts the instance if needed and waits until Android is up.
     pub fn launch(&self, index: u32, window: WindowMode, cancelled: &dyn Fn() -> bool) -> Result<Instance> {
-        let id = index.to_string();
-        if !self.get(index)?.running {
-            self.call(&["launch", "--index", &id])?;
+        // Usually it takes less than a minute.
+        const BOOT: Duration = Duration::from_secs(120);
+        if self.get(index)?.running {
+            // Whoever opened it may be using it, so it is only waited for.
+            let up = self.wait_until(index, window, Duration::from_secs(180), cancelled, |i| i.booted)?;
+            return up.context("the emulator is open but did not finish starting within 3 minutes");
         }
-        let deadline = Instant::now() + Duration::from_secs(180);
+        for again in [false, true] {
+            if again {
+                // Now and then one hangs while it starts, and works the next time.
+                self.quit(index)?;
+                self.wait_until(index, window, Duration::from_secs(30), cancelled, |i| !i.running)?;
+            }
+            self.start(index, window, cancelled)?;
+            if let Some(up) = self.wait_until(index, window, BOOT, cancelled, |i| i.booted)? {
+                return Ok(up);
+            }
+        }
+        bail!("the emulator did not finish starting, also not at the second try")
+    }
+
+    /// Only one at a time: LDPlayer sometimes hangs when several are started at the same moment.
+    fn start(&self, index: u32, window: WindowMode, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        static STARTING: Mutex<()> = Mutex::new(());
+        let _turn = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+        if cancelled() {
+            bail!("cancelled");
+        }
+        self.call(&["launch", "--index", &index.to_string()])?;
+        self.wait_until(index, window, Duration::from_secs(20), cancelled, |i| i.booted).map(|_| ())
+    }
+
+    /// Looks at the instance until it is as wanted. `None` if that took too long.
+    fn wait_until(
+        &self,
+        index: u32,
+        window: WindowMode,
+        limit: Duration,
+        cancelled: &dyn Fn() -> bool,
+        ok: impl Fn(&Instance) -> bool,
+    ) -> Result<Option<Instance>> {
+        let deadline = Instant::now() + limit;
         while Instant::now() < deadline {
             if cancelled() {
                 bail!("cancelled");
@@ -87,12 +125,12 @@ impl LdPlayer {
             let inst = self.get(index)?;
             // Repeated on purpose: LDPlayer shows its window again while it boots.
             set_window(inst.window, window);
-            if inst.booted {
-                return Ok(inst);
+            if ok(&inst) {
+                return Ok(Some(inst));
             }
             std::thread::sleep(Duration::from_millis(400));
         }
-        bail!("the emulator did not finish starting within 3 minutes")
+        Ok(None)
     }
 
     /// Turns root on in LDPlayer's settings. The VM must be closed: LDPlayer only applies it at the next start.

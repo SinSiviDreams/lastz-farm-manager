@@ -60,15 +60,13 @@ impl Game<'_, '_> {
     /// The menu of what is in the middle of the map. It opens by itself, but not always.
     pub(crate) fn target(&mut self, buttons: &[&str]) -> Result<Shot> {
         let ready = |s: &Shot| buttons.iter().any(|b| s.find(b, MENU).is_some());
-        for _ in 0..3 {
-            for _ in 0..3 {
-                let shot = self.look()?;
-                if ready(&shot) {
-                    return Ok(shot);
-                }
-                self.s.pause(Duration::from_millis(700))?;
+        for tries in 0..4 {
+            if tries > 0 {
+                self.tap(CENTRE)?;
             }
-            self.tap(CENTRE)?;
+            if let Ok(shot) = self.wait_at_most(3, "", ready) {
+                return Ok(shot);
+            }
         }
         bail!("The target on the map did not open.")
     }
@@ -196,11 +194,17 @@ pub(crate) fn radar(g: &mut Game) -> Result<()> {
         let (n, max) = stored(&shot).context("lost")?;
         const BUTTON: Area = (180, 885, 180, 60);
         if g.option("claim") == "now" || scores || max - n <= NEARLY_FULL {
-            shot = g.wait_for("the Claim All button", |s| s.find("Claim All", BUTTON).is_some())?;
-            // It is gold, but the only cost was doing the missions.
-            g.press_free(&shot, "Claim All", BUTTON, &["receive.detect.event.reward*"], "Claim radar chests")?;
-            g.achieved(format!("Claimed {} radar chests", radar.finished));
-            g.dismiss_reward()?;
+            // While there are missions the game could finish at once for fuel, it offers only that.
+            let quick = |s: &Shot| s.says_in("Quick Finish", BUTTON) || s.says_in("Can complete", (150, 850, 240, 40));
+            shot = g.wait_for("the button to claim", |s| s.find("Claim All", BUTTON).is_some() || quick(s))?;
+            if shot.find("Claim All", BUTTON).is_some() {
+                // It is gold, but the only cost was doing the missions.
+                g.press_free(&shot, "Claim All", BUTTON, &["receive.detect.event.reward*"], "Claim radar chests")?;
+                g.achieved(format!("Claimed {} radar chests", radar.finished));
+                g.dismiss_reward()?;
+            } else {
+                claim_one_by_one(g, there)?;
+            }
         } else {
             g.remark(format!("Holding {} radar chests for {}", radar.finished, if weekday(now_ms()) < 4 { "Friday" } else { "Monday" }));
         }
@@ -233,7 +237,8 @@ pub(crate) fn radar(g: &mut Game) -> Result<()> {
         match mission(g, &card, at) {
             Ok(true) => {
                 done += 1;
-                g.achieved_last("Ran", format!("Ran {done} radar mission{}", if done == 1 { "" } else { "s" }));
+                g.done.retain(|d| !d.starts_with("Ran "));
+                g.achieved(format!("Ran {done} radar mission{}", if done == 1 { "" } else { "s" }));
             }
             Ok(false) => {}
             // One that does not work is no reason to leave the others.
@@ -245,6 +250,33 @@ pub(crate) fn radar(g: &mut Game) -> Result<()> {
             Err(e) => return Err(e),
         }
         g.s.pause(Duration::from_secs(1))?;
+    }
+    Ok(())
+}
+
+/// Taps each chest on the radar. New missions take their places, so it looks again after every one.
+fn claim_one_by_one(g: &mut Game, there: impl Fn(&Shot) -> bool) -> Result<()> {
+    let mut tried: Vec<(i32, i32)> = Vec::new();
+    let mut claimed = 0;
+    for _ in 0..40 {
+        let shot = g.wait_for("the radar", &there)?;
+        let near = |a: &(i32, i32), b: &(i32, i32)| (a.0 - b.0).abs() < 12 && (a.1 - b.1).abs() < 12;
+        let Some(chest) = shot.radar_chests(PINS).into_iter().find(|c| !tried.iter().any(|t| near(t, c))) else { break };
+        if g.try_free(chest, &["receive.detect.event.reward*"], "Claim a radar chest")?.is_none() {
+            tried.push(chest);
+            // It was something else, which may have opened.
+            if !there(&g.look()?) {
+                g.s.dev.back()?;
+                g.s.pause(Duration::from_secs(1))?;
+            }
+            continue;
+        }
+        claimed += 1;
+        g.done = vec![format!("Claimed {claimed} radar chest{}", if claimed == 1 { "" } else { "s" })];
+        g.dismiss_reward()?;
+    }
+    if claimed == 0 {
+        g.remark("The radar chests could not be claimed");
     }
     Ok(())
 }
@@ -265,7 +297,7 @@ fn mission(g: &mut Game, card: &Shot, go: (i32, i32)) -> Result<bool> {
     Ok(menu.find("Attack", MENU).is_some() && g.attack(&menu, "Run a radar mission")?)
 }
 
-const PINS: Area = (85, 225, 370, 330);
+const PINS: Area = (85, 225, 370, 400);
 /// The radar finds 8 events every 8 hours. Chests are claimed on any day when there is no room for more than that.
 const NEARLY_FULL: i64 = 8;
 

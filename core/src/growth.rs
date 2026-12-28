@@ -301,7 +301,11 @@ fn start_upgrades(g: &mut Game) -> Result<()> {
         let (mut shot, mut why) = (None, String::new());
         for again in [false, true] {
             if again { g.recentre()? } else { g.to_city()? };
-            let at = g.bring(ground)?;
+            let mut at = g.bring(ground)?;
+            if again {
+                // The bubble of the building in front can cover the middle, so this time the roof.
+                at = (at.0 + 22, at.1 - 22);
+            }
             match open_upgrade(g, at, &title, dialog) {
                 Ok(mut s) => {
                     const NAME: Area = (120, 272, 300, 34);

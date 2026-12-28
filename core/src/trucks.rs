@@ -8,7 +8,6 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-const TRUCKS: (i32, i32) = (30, 597);
 const PER_DAY: i64 = 4;
 /// The lanes of one's own trucks.
 const LANES: [(i32, i32); 4] = [(303, 235), (211, 337), (303, 442), (211, 550)];
@@ -30,6 +29,13 @@ fn list(grades: &[i64]) -> String {
 
 fn screen(s: &Shot) -> bool {
     s.says("Others' Trucks") || s.says("My Truck")
+}
+
+/// Opens the screen with the trucks, from the base or the world map.
+fn open_trucks(g: &mut Game) -> Result<Shot> {
+    let from = g.wait_for("the button for the trucks", |s| s.truck_button().is_some())?;
+    let at = from.truck_button().context("lost")?;
+    g.open_when(&from, at, "the trucks", screen)
 }
 
 /// Whether the golden chest is over this lane; the road is grey.
@@ -63,13 +69,17 @@ pub(crate) fn send(g: &mut Game) -> Result<()> {
         return Ok(());
     }
     let (wanted, tickets): (i64, i64) = (grade(g.option("quality")), g.option("tickets").parse().unwrap_or(0));
-    let city = g.to_city()?;
-    let shot = g.open_when(&city, TRUCKS, "the trucks", screen)?;
+    g.to_city()?;
+    let shot = open_trucks(g)?;
     g.open_when(&shot, (422, 915), "my trucks", |s| s.says(MINE))?;
     g.s.pause(Duration::from_secs(1))?;
 
     let (finished, mut claimed) = (trucks.iter().filter(|t| arrived(t)).count(), 0);
-    for lane in LANES {
+    // More than once: other things on the road can cover a chest for a moment.
+    for lane in LANES.into_iter().cycle().take(3 * LANES.len()) {
+        if claimed == finished {
+            break;
+        }
         // A chest floats over trucks that have arrived. The others would only open their details.
         if chest(&g.look()?, lane) && g.try_free(lane, &["train.reward"], "Unload a truck")?.is_some() {
             claimed += 1;
@@ -191,12 +201,12 @@ pub(crate) fn plunder(g: &mut Game) -> Result<()> {
         strongest: 0,
         now: now_ms(),
     };
-    let mut shot = g.to_city()?;
+    g.to_city()?;
     let mut tried = BTreeSet::new();
     let (mut won, mut looks) = (Vec::new(), 0);
     'fights: while done < most {
         g.s.forget()?;
-        g.open_when(&shot, TRUCKS, "the trucks", screen)?;
+        open_trucks(g)?;
         // The strength of the best heroes shows in the first fight; until then that of the farm's own escorts will do.
         let escort = g.s.last("train.data")["myTrainList"].as_array().into_iter().flatten().map(|t| int(&t["marchInfo"]["power"])).max();
         let known = g.today("strength").max(escort.unwrap_or(0));
@@ -217,17 +227,19 @@ pub(crate) fn plunder(g: &mut Game) -> Result<()> {
         };
         tried.insert(next.id);
         if !show(g, &next)? {
+            g.to_city()?;
             continue 'fights;
         }
-        shot = g.look()?;
+        let shot = g.look()?;
         const PLUNDER: Area = (120, 805, 145, 40);
         // Shows it on the map. It says which truck it is, so a misread number can't lead to the wrong one.
         let r = g.press_free(&shot, "Plunder!", PLUNDER, &["train.info.now"], "Go to a truck")?;
         if int(&r.params["train"]["uuid"]) != next.id {
-            shot = g.to_city()?;
+            g.to_city()?;
             continue;
         }
-        let map = g.wait_at_most(20, "the truck on the map", |s| s.find("Plunder", (220, 560, 100, 35)).is_some())?;
+        // The button's word can be hidden by names on the map.
+        let map = g.wait_at_most(20, "the truck on the map", on_map)?;
         let ready = |s: &Shot| s.find("Fight", crate::marches::FIGHT).is_some();
         // The first time, the game explains something there.
         let mut line_up = g.open_when(&map, (270, 550), "the line-up for the fight", |s| ready(s) || s.says("Tap to close"))?;
@@ -250,9 +262,14 @@ pub(crate) fn plunder(g: &mut Game) -> Result<()> {
                 break;
             }
         }
-        shot = g.wait_for("the map", |s| s.place() == Place::World).or_else(|_| g.to_city())?;
+        g.wait_for("the map", |s| s.place() == Place::World).or_else(|_| g.to_city())?;
     }
     Ok(())
+}
+
+/// Whether the map shows a truck that can be plundered.
+fn on_map(s: &Shot) -> bool {
+    s.find("Plunder", (220, 560, 100, 35)).is_some() || s.says("Cargo Left") && s.map_button().is_some_and(|(_, y)| (y - 550).abs() < 15)
 }
 
 /// The same digits, or one more or less: the picture beside the number is sometimes read as one.
@@ -316,6 +333,16 @@ mod tests {
         assert_eq!(prey(&trains, &r).iter().map(|p| p.id).collect::<Vec<_>>(), [10, 9]);
         let r = Rules { home: None, ours: "ABC".into(), ..r };
         assert!(prey(&trains, &r).iter().all(|p| p.id != 1), "never the own alliance, whatever the state");
+    }
+
+    /// Real screenshots stay out of git, so this only runs where they exist.
+    #[test]
+    fn sees_a_truck_with_a_covered_button() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../research/screens");
+        let shot = |n: &str| std::fs::read(dir.join(n)).ok().map(|png| super::Shot::new(png).unwrap());
+        if let Some(truck) = shot("fail_vm2-plunder.png") {
+            assert!(super::on_map(&truck) && !super::on_map(&shot("26_world.png").unwrap()));
+        }
     }
 
     #[test]
