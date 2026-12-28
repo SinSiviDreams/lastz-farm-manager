@@ -146,10 +146,10 @@ pub(crate) fn speed_ups(g: &mut Game) -> Result<()> {
                     if !busy || left <= 0 || reached(g) {
                         continue;
                     }
-                    let city = g.to_city()?;
+                    g.to_city()?;
                     let at = g.bring(camp.bubble())?;
                     const BUTTON: Area = (310, 895, 180, 45);
-                    let shot = g.open_building(&city, at, "Train", "the training screen", |s| s.find("Speed Up", BUTTON).is_some())?;
+                    let shot = g.open_building(at, "Train", "the training screen", |s| s.find("Speed Up", BUTTON).is_some())?;
                     let button = shot.find("Speed Up", BUTTON).context("lost")?.centre();
                     g.open_when(&shot, button, "the speed-ups", |s| s.says(TITLE))?;
                     let n = apply(g, kind, left)?;

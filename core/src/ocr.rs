@@ -11,6 +11,8 @@ pub struct Line {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    /// Each word with its x and width: things that stand side by side are often taken for one line.
+    pub words: Vec<(String, i32, i32)>,
 }
 
 impl Line {
@@ -86,13 +88,15 @@ pub fn read_part(png: &[u8], ink: Ink, part: Option<(i32, i32, i32, i32)>) -> Re
     let mut out = Vec::new();
     for line in engine.RecognizeAsync(&bitmap)?.get()?.Lines()? {
         let (mut x1, mut y1, mut x2, mut y2) = (f32::MAX, f32::MAX, 0f32, 0f32);
+        let s = |v: f32| (v / SCALE as f32).round() as i32;
+        let mut words = Vec::new();
         for word in line.Words()? {
             let r = word.BoundingRect()?;
             (x1, y1) = (x1.min(r.X), y1.min(r.Y));
             (x2, y2) = (x2.max(r.X + r.Width), y2.max(r.Y + r.Height));
+            words.push((word.Text()?.to_string(), left + s(r.X), s(r.Width)));
         }
-        let s = |v: f32| (v / SCALE as f32).round() as i32;
-        out.push(Line { text: line.Text()?.to_string(), x: left + s(x1), y: top + s(y1), w: s(x2 - x1), h: s(y2 - y1) });
+        out.push(Line { text: line.Text()?.to_string(), x: left + s(x1), y: top + s(y1), w: s(x2 - x1), h: s(y2 - y1), words });
     }
     Ok(out)
 }

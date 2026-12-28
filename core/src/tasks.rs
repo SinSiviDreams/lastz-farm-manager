@@ -523,11 +523,16 @@ fn event_chests(g: &mut Game) -> Result<()> {
     const PREPARED: (&str, &str, [(i32, i32); 3]) = ("60002", "Full Preparedness chest", [(127, 462), (269, 462), (411, 462)]);
     const MEDALS: (&str, &str, [(i32, i32); 3]) = ("60004", "Medal chest", [(267, 293), (361, 293), (455, 293)]);
     const DUEL: (&str, &str, [(i32, i32); 3]) = ("70000", "Duel chest", [(139, 412), (271, 412), (401, 412)]);
-    let screens: [(_, &str, &[_]); 2] = [(marches::EVENTS, "Calendar", &[PREPARED, MEDALS]), ((503, 208), "Today's Theme", &[DUEL])];
-    for (button, sign, events) in screens {
+    // On Sunday the duel's screen shows how the week ended, without chests.
+    let screens: [(_, &str, &str, &[_]); 2] =
+        [(marches::EVENTS, "Calendar", "Calendar", &[PREPARED, MEDALS]), ((503, 208), "Today's Theme", "Total Score", &[DUEL])];
+    for (button, sign, over, events) in screens {
         let city = g.to_city()?;
-        g.open_when(&city, button, sign, |s| s.says(sign))?;
+        g.open_when(&city, button, sign, |s| s.says(sign) || s.says(over))?;
         g.s.pause(Duration::from_secs(1))?;
+        if !g.look()?.says(sign) {
+            continue;
+        }
         for (id, name, chests) in events {
             let event = g.s.last(&format!("hero.event.info.get {id}"))["eventList"][0].clone();
             if event["userScore"]["canRwdFlag"] != 1 {
@@ -628,30 +633,38 @@ fn train(g: &mut Game) -> Result<()> {
     // The hospital has an entry for every tier that is unlocked.
     let unlocked: Vec<i64> =
         login["hospital"].as_array().into_iter().flatten().filter_map(|a| a["armyId"].as_str()?.parse().ok()).collect();
-    let mut city = g.to_city()?;
+    g.to_city()?;
     for camp in base::buildings(&login, &base::CAMPS) {
         let name = ["shooters", "assaulters", "riders"][base::CAMPS.iter().position(|c| *c == camp.kind).unwrap_or(0)];
         let Some((q, finished)) = queue(&login, camp.uuid) else { continue };
         if !g.wants(&camp.kind.to_string()) || running(q) {
             continue;
         }
-        let at = g.bring(camp.bubble())?;
         if finished {
-            if g.try_free(at, &["queue.finish"], &format!("Collect {name}"))?.is_none() {
+            if !g.collect_finished(camp.bubble(), &format!("Collect {name}"))? {
                 bail!("The finished {name} could not be collected.");
             }
             let n = q["itemObj"]["itemId"].as_str().and_then(|s| s.split(';').nth(1)).unwrap_or("");
             g.achieved(format!("Collected {n} {name}"));
             g.s.pause(Duration::from_secs(3))?;
-            city = g.look()?;
         }
-        const BUTTON: Area = (310, 885, 175, 40);
-        let shot = g.open_building(&city, at, "Train", &format!("the training screen for {name}"), |s| s.find("Train", BUTTON).is_some())?;
-        let price = g.price(&shot, (60, 590, 420, 50))?;
-        if price.iter().all(|(_, n)| *n == 0) {
+        let at = g.bring(camp.bubble())?;
+        let mut shot = g.open_building(at, "Train", &format!("the training screen for {name}"), |s| s.find("Train", BUTTON).is_some())?;
+        const PRICE: Area = (60, 590, 420, 50);
+        let prices = shot.prices(PRICE);
+        if !prices.is_empty() && prices.iter().all(|(n, _)| *n == 0) {
             g.remark("The unit cap is reached, so no more can be trained. Upgrading the Military Center raises it");
             break;
         }
+        if !best_tier(&shot) {
+            let Some(better) = choose_best_tier(g)? else {
+                g.remark(format!("The highest tier of {name} could not be chosen, so none were trained"));
+                g.to_city()?;
+                continue;
+            };
+            shot = better;
+        }
+        let price = g.price(&shot, PRICE, &[Resource::Food, Resource::Wood])?;
         if g.affordable(&price, &format!("Training {name}")) {
             let r = g.press(&shot, "Train", BUTTON, &["army.add"], &format!("Train {name}"))?.params;
             for (resource, n) in price {
@@ -665,37 +678,74 @@ fn train(g: &mut Game) -> Result<()> {
                 g.remark(format!("Tier {} was offered although tier {} is unlocked", tier(army), tier(*best)));
             }
         }
-        city = g.to_city()?;
+        g.to_city()?;
     }
     Ok(())
+}
+
+const BUTTON: Area = (310, 885, 175, 40);
+
+/// The button to train is blue while a lower tier than possible is chosen. Pressed then, the game asks whether that is
+/// meant. It chooses one by itself if the farm has lower troops that can be promoted.
+fn best_tier(s: &Shot) -> bool {
+    s.find("Train", BUTTON).is_some_and(|b| s.is_green(b))
+}
+
+/// On the training screen, picks the highest tier that is unlocked.
+fn choose_best_tier(g: &mut Game) -> Result<Option<Shot>> {
+    // Those that are locked are grey.
+    let unlocked = |s: &Shot, x: i32| {
+        [-28, 28].iter().any(|dx| {
+            let (r, g, b) = s.colour(x + dx, 762);
+            r.max(g).max(b) - r.min(g).min(b) > 25
+        })
+    };
+    // To the end of the row, where the highest are.
+    for _ in 0..2 {
+        g.s.dev.swipe((440, 800), (100, 800), 700)?;
+        g.s.pause(SETTLE)?;
+    }
+    for _ in 0..3 {
+        let shot = g.look()?;
+        for x in [432, 335, 238, 141] {
+            if unlocked(&shot, x) {
+                g.tap((x, 789))?;
+                if let Ok(s) = g.wait_at_most(2, "", best_tier) {
+                    return Ok(Some(s));
+                }
+            }
+        }
+        g.s.dev.swipe((120, 800), (410, 800), 900)?;
+        g.s.pause(SETTLE)?;
+    }
+    Ok(None)
 }
 
 fn heal(g: &mut Game) -> Result<()> {
     let login = g.s.last("push.init.small").clone();
     let hospitals = base::buildings(&login, &[base::HOSPITAL]);
     // Several hospitals share one queue, which belongs to one of them.
-    let Some((at, q, finished)) = hospitals.iter().find_map(|h| queue(&login, h.uuid).map(|(q, f)| (h.bubble(), q, f))) else {
+    let Some((bubble, q, finished)) = hospitals.iter().find_map(|h| queue(&login, h.uuid).map(|(q, f)| (h.bubble(), q, f))) else {
         return Ok(());
     };
     let waiting: i64 = login["hospital"].as_array().into_iter().flatten().filter_map(|a| a["dead"].as_i64()).sum();
     if running(q) && q["isHelped"] == 1 || !running(q) && !finished && waiting == 0 {
         return Ok(());
     }
-    let mut city = g.to_city()?;
-    let at = g.bring(at)?;
+    g.to_city()?;
     if finished {
-        if g.try_free(at, &["queue.finish"], "Collect healed troops")?.is_none() {
+        if !g.collect_finished(bubble, "Collect healed troops")? {
             bail!("The healed troops could not be collected.");
         }
         g.achieved("Collected healed troops");
         g.s.pause(Duration::from_secs(3))?;
-        city = g.look()?;
     }
+    let at = g.bring(bubble)?;
     if !running(q) && waiting > 0 {
         const BUTTON: Area = (345, 812, 130, 35);
         let ready = |s: &Shot| s.title() == "Hospital" && s.find("Heal", BUTTON).is_some();
-        let shot = g.open_building(&city, at, "Heal", "the hospital", ready)?;
-        let price = g.price(&shot, (10, 725, 520, 40))?;
+        let shot = g.open_building(at, "Heal", "the hospital", ready)?;
+        let price = g.price(&shot, (10, 725, 520, 40), &[])?;
         if !g.affordable(&price, "Healing") {
             return Ok(());
         }

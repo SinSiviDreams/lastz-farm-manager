@@ -1,8 +1,9 @@
 //! Works out what the game is showing, from the text on a screenshot and a few colours.
 
 use crate::base::{self, Tiles};
-use crate::ocr::{read_ink, Ink, Line};
+use crate::ocr::{read_ink, read_part, Ink, Line};
 use anyhow::{bail, Context, Result};
+use std::cell::RefCell;
 
 /// Every emulator must have this size; the positions used here depend on it.
 pub const SIZE: (usize, usize) = (540, 960);
@@ -15,6 +16,8 @@ pub struct Shot {
     pub png: Vec<u8>,
     rgb: Vec<u8>,
     pub lines: Vec<Line>,
+    /// Small areas where something was looked for in vain, for [`Shot::look_closer`].
+    missed: RefCell<Vec<Area>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +63,21 @@ pub(crate) fn amount(s: &str) -> Option<i64> {
     Some((number.trim_end().parse::<f64>().ok()? * times).round() as i64)
 }
 
+/// Adds what a second reading found that the first one did not.
+fn add(lines: &mut Vec<Line>, more: Vec<Line>) {
+    for l in more {
+        if !lines.iter().any(|w| (w.x - l.x).abs() < 12 && (w.y - l.y).abs() < 8 && plain(&w.text) == plain(&l.text)) {
+            lines.push(l);
+        }
+    }
+}
+
+/// Where to tap when Android says that the game isn't responding: on Wait. It only needs time, on a busy computer.
+pub(crate) fn not_responding(lines: &[Line]) -> Option<(i32, i32)> {
+    lines.iter().find(|l| plain(&l.text).contains(&plain("isn't responding")))?;
+    Some(lines.iter().find(|l| plain(&l.text) == plain("Wait")).map_or((181, 573), Line::centre))
+}
+
 fn inside(l: &Line, a: Area) -> bool {
     let (x, y) = l.centre();
     (a.0..a.0 + a.2).contains(&x) && (a.1..a.1 + a.3).contains(&y)
@@ -70,18 +88,50 @@ impl Shot {
         let rgb = pixels(&png)?;
         // White lettering first: that is what buttons and titles have, and it is read more reliably on its own.
         let mut lines = read_ink(&png, Ink::White)?;
-        for l in read_ink(&png, Ink::Any)? {
-            if !lines.iter().any(|w| (w.x - l.x).abs() < 12 && (w.y - l.y).abs() < 8 && plain(&w.text) == plain(&l.text)) {
-                lines.push(l);
+        add(&mut lines, read_ink(&png, Ink::Any)?);
+        Ok(Self { png, rgb, lines, missed: RefCell::default() })
+    }
+
+    /// Reads the small areas again in which something was looked for in vain, each on its own: a short word can be lost
+    /// among everything else on the screen. Returns whether there were any.
+    pub fn look_closer(&mut self) -> Result<bool> {
+        let missed = self.missed.take();
+        for (x, y, w, h) in &missed {
+            // A little more than the area, but still on the picture.
+            let (left, top) = ((x - 8).max(0), (y - 8).max(0));
+            let part = (left, top, (x + w + 8).min(SIZE.0 as i32) - left, (y + h + 8).min(SIZE.1 as i32) - top);
+            for ink in [Ink::White, Ink::Any] {
+                let more = read_part(&self.png, ink, Some(part))?;
+                add(&mut self.lines, more);
             }
         }
-        Ok(Self { png, rgb, lines })
+        Ok(!missed.is_empty())
     }
 
     /// A line that says exactly this (ignoring case, spaces and punctuation).
     pub fn find(&self, text: &str, area: Area) -> Option<&Line> {
         let here = || self.lines.iter().filter(|l| inside(l, area));
-        here().find(|l| plain(&l.text) == plain(text)).or_else(|| here().find(|l| same(&l.text, text)))
+        let found = here().find(|l| plain(&l.text) == plain(text)).or_else(|| here().find(|l| same(&l.text, text)));
+        const SMALL: i32 = 50_000;
+        if found.is_none() && area.2 * area.3 <= SMALL && !self.missed.borrow().contains(&area) {
+            self.missed.borrow_mut().push(area);
+        }
+        found
+    }
+
+    /// Where one of several names in a row is, such as those of tabs. Neighbours are often read as one line. Not for
+    /// buttons: "Help" is also a part of "Help All".
+    pub fn find_name(&self, name: &str, area: Area) -> Option<(i32, i32)> {
+        if let Some(l) = self.find(name, area) {
+            return Some(l.centre());
+        }
+        let rows = self.lines.iter().filter(|l| (area.1..area.1 + area.3).contains(&l.centre().1));
+        rows.flat_map(|l| (0..l.words.len()).flat_map(move |a| (a + 1..=l.words.len()).map(move |b| (l, &l.words[a..b])))).find_map(|(l, run)| {
+            let text: String = run.iter().map(|w| w.0.as_str()).collect();
+            let (first, last) = (run.first()?, run.last()?);
+            let x = (first.1 + last.1 + last.2) / 2;
+            (same(&text, name) && (area.0..area.0 + area.2).contains(&x)).then_some((x, l.centre().1))
+        })
     }
 
     pub fn all(&self, text: &str, area: Area) -> Vec<&Line> {
@@ -309,6 +359,12 @@ impl Shot {
         })
     }
 
+    /// The game paints the button for what it advises green, and others that cost nothing special blue.
+    pub fn is_green(&self, button: &Line) -> bool {
+        let (r, g, b) = self.colour(button.x - 14, button.centre().1);
+        !self.is_gold(button) && g > r && g as i32 > b as i32 + 40
+    }
+
     /// The green plus of something that can still be filled.
     pub fn is_plus(&self, at: (i32, i32)) -> bool {
         let (r, g, b) = self.colour(at.0, at.1);
@@ -384,6 +440,9 @@ mod tests {
     #[test]
     fn reads_amounts() {
         assert_eq!(["578.5K", "67.OM", "1,200", "12", "x"].map(amount), [Some(578_500), Some(67_000_000), Some(1200), Some(12), None]);
+        let l = |text: &str, y| Line { text: text.into(), x: 150, y, w: 60, h: 14, words: vec![] };
+        assert_eq!(not_responding(&[l("Last Z isn't responding", 480), l("Close app", 520), l("Wait", 566)]), Some((180, 573)));
+        assert_eq!(not_responding(&[l("Wait", 566)]), None);
         assert!(same("Tiain", "Train") && same("ClåimAlI", "Claim All") && !same("Heat", "Heal") && !same("Trade", "Train"));
     }
 
@@ -420,6 +479,25 @@ mod tests {
         }
         for popup in ["01_city", "50_live", "r_01", "r_02"] {
             assert!(shot(popup).unwrap().close_button().is_some(), "{popup}");
+        }
+        // Screens on which a task once got stuck.
+        if let Some(mut train) = shot("fail_vm5-train") {
+            const TRAIN: Area = (310, 885, 175, 40);
+            assert!(train.find("Train", TRAIN).is_some() || train.look_closer().unwrap() && train.find("Train", TRAIN).is_some());
+            assert_eq!(shot("fail_vm5-collect").unwrap().place(), Place::City, "crossed swords are no pop-up");
+            let best = shot("u_tr3").unwrap();
+            assert!(best.is_green(best.find("Train", TRAIN).unwrap()));
+            const TABS: Area = (75, 930, 465, 28);
+            let events = shot("fail_vm5-furylord").unwrap();
+            assert!(events.find_name("The Tyrant", TABS).is_some_and(|(x, _)| (x - 159).abs() < 9) && events.find_name("Furylord", TABS).is_none());
+            const TILES: Area = (62, 668, 416, 28);
+            let search = shot("fail_vm2-gather").unwrap();
+            let x = |name| search.find_name(name, TILES).map(|at| at.0 / 50);
+            assert_eq!(["Lumberyard", "Farmland", "Power Plant", "Mining Zone"].map(x), [None, Some(3), Some(5), Some(8)]);
+            let duel = shot("fail_vm2-freebies").unwrap();
+            assert!(duel.says("Total Score") && !duel.says("Today's Theme"));
+            assert_eq!(shot("fail_vm5-rallies").unwrap().place(), Place::Other("Conflict Intel".into()));
+            assert!(shot("fail_vm5-research").unwrap().find("Complete", (300, 290, 185, 130)).is_some());
         }
         for none in ["36_al_help", "26_world", "r_08", "r_11", "24_vip", "q_02"] {
             assert_eq!(shot(none).unwrap().close_button(), None, "{none}");

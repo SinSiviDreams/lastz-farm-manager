@@ -10,7 +10,7 @@
 use crate::base;
 use crate::now_ms;
 use crate::profile::{Mode, Profile, Resource, TaskOptions};
-use crate::screen::{Area, Place, Shot, ANYWHERE};
+use crate::screen::{not_responding, Area, Place, Shot, ANYWHERE};
 use crate::session::Session;
 use crate::sfs::Message;
 use crate::state::FarmState;
@@ -41,6 +41,11 @@ impl std::fmt::Display for Rehearsed {
     }
 }
 impl std::error::Error for Rehearsed {}
+
+/// Whether a task has to end with this, rather than go on with the next thing it can do.
+pub(crate) fn is_final(e: &anyhow::Error) -> bool {
+    e.is::<Rehearsed>() || e.is::<Alarm>()
+}
 
 /// Something is wrong enough that nothing more may be pressed on this farm until the user has looked.
 #[derive(Debug)]
@@ -75,8 +80,8 @@ pub struct Game<'g, 's> {
     /// What was achieved by the task now running.
     pub done: Vec<String>,
     remarks: Vec<String>,
-    /// What the farm has, as of the last answer that said so.
-    stock: BTreeMap<Resource, i64>,
+    /// What the farm has, as of the last answer that said so, also one to an earlier task.
+    stock: &'g mut BTreeMap<Resource, i64>,
     spent: BTreeMap<Resource, i64>,
     /// Spent earlier today, for the daily limits.
     spent_today: BTreeMap<Resource, i64>,
@@ -160,9 +165,15 @@ impl Game<'_, '_> {
     }
 
     pub fn look(&mut self) -> Result<Shot> {
-        self.s.listen(Duration::ZERO)?;
-        self.s.dev.close_ads();
-        Shot::new(self.s.dev.screenshot_png()?)
+        for _ in 0..10 {
+            self.s.listen(Duration::ZERO)?;
+            self.s.dev.close_ads();
+            let shot = Shot::new(self.s.dev.screenshot_png()?)?;
+            let Some(wait) = not_responding(&shot.lines) else { return Ok(shot) };
+            self.s.dev.tap(wait.0, wait.1)?;
+            self.s.pause(Duration::from_secs(3))?;
+        }
+        bail!("The game stopped responding.")
     }
 
     /// A tap that only moves between screens or closes something.
@@ -179,8 +190,8 @@ impl Game<'_, '_> {
     pub(crate) fn wait_at_most(&mut self, seconds: u64, what: &str, ok: impl Fn(&Shot) -> bool) -> Result<Shot> {
         let end = Instant::now() + Duration::from_secs(seconds);
         loop {
-            let shot = self.look()?;
-            if ok(&shot) {
+            let mut shot = self.look()?;
+            if ok(&shot) || shot.look_closer()? && ok(&shot) {
                 return Ok(shot);
             }
             if Instant::now() > end {
@@ -195,13 +206,19 @@ impl Game<'_, '_> {
         for _ in 0..12 {
             let shot = self.look()?;
             match (shot.place(), shot.close_button()) {
-                (Place::City, None) => return Ok(shot),
+                // Pop-ups darken the rest, so its corner would not be readable under one. What looks like their button here
+                // is a bubble of the base: the red one with crossed swords, for example.
+                (Place::City, _) => return Ok(shot),
                 (Place::ExitDialog, _) => {
                     let cancel = shot.find("Cancel", ANYWHERE).map(|l| l.centre()).context("The exit question has no Cancel.")?;
                     self.tap(cancel)?;
                 }
+                (Place::World, _) => {
+                    self.tap(HOME_TOGGLE)?;
+                    // The game then shows the base as it does after login.
+                    *self.view = (0.0, 0.0);
+                }
                 (_, Some(x)) => self.tap(x)?,
-                (Place::World, _) => self.tap(HOME_TOGGLE)?,
                 _ => {
                     self.s.dev.back()?;
                     self.s.pause(SETTLE)?;
@@ -214,6 +231,17 @@ impl Game<'_, '_> {
             }
         }
         bail!("The way back to the base was not found.")
+    }
+
+    /// Goes to the world map and back. That puts the base exactly where it was after login, however far off the count of
+    /// its movements is by now.
+    pub(crate) fn recentre(&mut self) -> Result<Shot> {
+        let city = self.to_city()?;
+        self.open_when(&city, HOME_TOGGLE, "the world map", |s| s.place() == Place::World)?;
+        self.s.pause(Duration::from_secs(1))?;
+        self.to_city()?;
+        self.s.pause(Duration::from_secs(1))?;
+        self.look()
     }
 
     /// Taps something that opens the screen called `title`.
@@ -290,6 +318,10 @@ impl Game<'_, '_> {
     /// Moves the view until this point of the base (as seen after login) is not covered by buttons, and returns where it
     /// is now.
     pub fn bring(&mut self, point: (i32, i32)) -> Result<(i32, i32)> {
+        // Every movement is measured with a small error, so a new one starts from the known position.
+        if *self.view != (0.0, 0.0) && !base::uncovered(base::shifted(point, *self.view)) {
+            self.recentre()?;
+        }
         for _ in 0..6 {
             let now = base::shifted(point, *self.view);
             if base::uncovered(now) {
@@ -312,6 +344,20 @@ impl Game<'_, '_> {
         bail!("That part of the base could not be reached.")
     }
 
+    /// Taps the bubble of finished work in the base. Returns whether the server handed it over.
+    pub(crate) fn collect_finished(&mut self, bubble: (i32, i32), what: &str) -> Result<bool> {
+        for again in [false, true] {
+            if again {
+                self.recentre()?;
+            }
+            let at = self.bring(bubble)?;
+            if self.try_free(at, &["queue.finish"], what)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The game slides the view when a building's menu would not fit on the screen; this keeps track of that.
     pub(crate) fn follow(&mut self, before: &Shot, after: &Shot) {
         if let Some(by) = before.moved(after, (0.0, 0.0)) {
@@ -321,12 +367,13 @@ impl Game<'_, '_> {
 
     /// Opens a building's screen. A tap on its bubble does that directly; without a bubble the tap opens the building's
     /// round menu, which has a button called `entry`.
-    pub fn open_building(&mut self, city: &Shot, at: (i32, i32), entry: &str, what: &str, there: impl Fn(&Shot) -> bool) -> Result<Shot> {
+    pub fn open_building(&mut self, at: (i32, i32), entry: &str, what: &str, there: impl Fn(&Shot) -> bool) -> Result<Shot> {
+        let city = self.look()?;
         let mut shot = None;
         for _ in 0..4 {
             // The menu hangs below the building.
             let menu: Area = (at.0 - 130, at.1, 260, 340);
-            let seen: &Shot = shot.as_ref().unwrap_or(city);
+            let seen: &Shot = shot.as_ref().unwrap_or(&city);
             let in_menu = seen.find(entry, menu).filter(|l| l.centre().1 < 860).map(|l| (l.centre().0, l.centre().1 - 28));
             // Its last button is where it is even if the scenery makes the word unreadable: right of the green one.
             let last = seen.upgrade_button().map(|(x, y)| (x + 59, y - 14));
@@ -336,7 +383,7 @@ impl Game<'_, '_> {
                 Ok(s) => return Ok(s),
                 Err(_) => {
                     let now = self.look()?;
-                    self.follow(shot.as_ref().unwrap_or(city), &now);
+                    self.follow(shot.as_ref().unwrap_or(&city), &now);
                     shot = Some(now);
                 }
             }
@@ -371,7 +418,8 @@ impl Game<'_, '_> {
         (self.say)(what);
         self.s.forget()?;
         self.s.dev.tap(at.0, at.1)?;
-        let reply = self.s.reply(replies, Duration::from_secs(8))?;
+        // Usually it takes a second; much longer when the computer or the line is busy.
+        let reply = self.s.reply(replies, Duration::from_secs(20))?;
         let reply = reply.with_context(|| {
             let heard = self.s.heard().join(", ");
             let heard = if heard.is_empty() { "nothing".into() } else { heard };
@@ -427,12 +475,7 @@ impl Game<'_, '_> {
 
     /// Many answers of the server contain what the farm has now.
     fn take_stock(&mut self, answer: &Value) {
-        let v = if answer["resource"].is_object() { &answer["resource"] } else { answer };
-        for r in Resource::ALL {
-            if let Some(n) = v[r.name_on_server()].as_i64() {
-                self.stock.insert(r, n);
-            }
-        }
+        self.stock.extend(stock_in(answer));
     }
 
     pub fn has(&self, r: Resource) -> i64 {
@@ -460,21 +503,22 @@ impl Game<'_, '_> {
         *self.spent.entry(r).or_default() += amount;
     }
 
-    /// The price shown in this area of the screen. Which resource it is follows from the amount the farm has of it.
-    pub fn price(&self, shot: &Shot, area: Area) -> Result<Vec<(Resource, i64)>> {
+    /// The price shown in this area of the screen. Which resource it is follows from the amount the farm has of it, or
+    /// else from the order in which this screen shows them, if that is known.
+    pub fn price(&mut self, shot: &Shot, area: Area, order: &[Resource]) -> Result<Vec<(Resource, i64)>> {
         let prices = shot.prices(area);
         if prices.is_empty() {
             bail!("The price could not be read.");
         }
-        let mut left = Resource::ALL.to_vec();
-        let mut out = Vec::new();
-        for (need, have) in prices {
-            let off = |r: &Resource| (self.has(*r) - have).abs() as f64 / have.max(1) as f64;
-            let i = (0..left.len()).min_by(|a, b| off(&left[*a]).total_cmp(&off(&left[*b]))).filter(|i| off(&left[*i]) < 0.03);
-            let i = i.context("The price could not be matched to a resource.")?;
-            out.push((left.remove(i), need));
+        if let Some(found) = match_prices(&prices, |r| self.has(r)) {
+            return Ok(found);
         }
-        Ok(out)
+        if prices.len() != order.len() {
+            bail!("The price could not be matched to a resource.");
+        }
+        // What the screen says the farm has is newer than what is remembered.
+        self.stock.extend(order.iter().copied().zip(prices.iter().map(|p| p.1)));
+        Ok(order.iter().copied().zip(prices.iter().map(|p| p.0)).collect())
     }
 
     /// Whether all of this may be spent; if not, the log says why.
@@ -517,6 +561,33 @@ impl Resource {
     }
 }
 
+/// What an answer says the farm has now.
+fn stock_in(answer: &Value) -> Vec<(Resource, i64)> {
+    let v = if answer["resource"].is_object() { &answer["resource"] } else { answer };
+    let named = Resource::ALL.into_iter().filter_map(|r| Some((r, v[r.name_on_server()].as_i64()?)));
+    // Rewards are listed as what was added and what that makes, with numbers for the resources.
+    let kind = |x: &Value| match x["type"].as_i64()? {
+        20 => Some(Resource::Zent),
+        1 => Some(Resource::Food),
+        31 => Some(Resource::Wood),
+        _ => None,
+    };
+    let added = answer["reward"].as_array().into_iter().flatten().filter_map(|x| Some((kind(x)?, x["total"].as_i64()?)));
+    named.chain(added).collect()
+}
+
+/// Tells by the amounts the farm has which resources these prices ("needed/available") are in.
+fn match_prices(prices: &[(i64, i64)], has: impl Fn(Resource) -> i64) -> Option<Vec<(Resource, i64)>> {
+    let mut left = Resource::ALL.to_vec();
+    let mut out = Vec::new();
+    for &(need, have) in prices {
+        let off = |r: &Resource| (has(*r) - have).abs() as f64 / have.max(1) as f64;
+        let i = (0..left.len()).min_by(|a, b| off(&left[*a]).total_cmp(&off(&left[*b]))).filter(|i| off(&left[*i]) < 0.03)?;
+        out.push((left.remove(i), need));
+    }
+    Some(out)
+}
+
 pub fn held(s: &FarmState, r: Resource) -> Option<i64> {
     match r {
         Resource::Zent => s.resources.zent,
@@ -556,7 +627,7 @@ pub fn run(
     s.pause(Duration::from_secs(6))?;
     let mut diamonds = state.diamonds;
     let (mut changed, mut failures, mut view) = (false, 0, (0.0, 0.0));
-    let mut sent = Vec::new();
+    let (mut sent, mut stock) = (Vec::new(), BTreeMap::new());
     let mut tally = Tally::load(store, vm, day)?;
     // The Tyrant only stays for a quarter of an hour, so nothing else goes first then.
     if tally.tyrant().is_some_and(|(from, until)| (from - crate::rallies::TYRANT_WAIT..until).contains(&now_ms())) {
@@ -579,7 +650,7 @@ pub fn run(
             say,
             done: Vec::new(),
             remarks: Vec::new(),
-            stock: BTreeMap::new(),
+            stock: &mut stock,
             spent: BTreeMap::new(),
             spent_today: store.spent_since(vm, day)?,
             sent: &mut sent,
@@ -659,4 +730,25 @@ fn check_diamonds(g: &mut Game, before: &mut Option<i64>) -> Result<()> {
         return Err(anyhow!("The diamond counter could not be read reliably."));
     }
     Ok(()) // not readable at all, for example behind a banner; the next login shows the exact number
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn knows_the_stock_from_answers() {
+        let named = json!({"resource": {"money": 5, "metal": 7}, "reward": []});
+        assert_eq!(stock_in(&named), [(Resource::Zent, 5), (Resource::Food, 7)]);
+        let idle = json!({"reward": [{"total": 900, "type": 20, "value": 3}, {"total": 80, "type": 1, "value": 6}, {"total": 70, "type": 31, "value": 6}, {"type": 7, "total": 1}]});
+        assert_eq!(stock_in(&idle), [(Resource::Zent, 900), (Resource::Food, 80), (Resource::Wood, 70)]);
+    }
+
+    #[test]
+    fn tells_prices_by_the_stock() {
+        let has = |r| match r { Resource::Food => 1_000, Resource::Wood => 2_000, _ => 0 };
+        assert_eq!(match_prices(&[(10, 1_990), (20, 1_001)], has), Some(vec![(Resource::Wood, 10), (Resource::Food, 20)]));
+        assert_eq!(match_prices(&[(10, 1_500)], has), None);
+    }
 }

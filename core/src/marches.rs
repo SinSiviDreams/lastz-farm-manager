@@ -1,6 +1,6 @@
 //! Tasks that send troops across the world map: radar missions, zombies and gathering.
 
-use crate::actions::{held, Game, ARROW};
+use crate::actions::{held, is_final, Game, ARROW};
 use crate::now_ms;
 use crate::profile::Resource;
 use crate::schedule::{game_minutes, weekday};
@@ -210,7 +210,7 @@ pub(crate) fn radar(g: &mut Game) -> Result<()> {
     }
     // Those that were tried, so they are not tried again.
     let mut tried: Vec<(i32, i32)> = Vec::new();
-    let mut done = 0;
+    let (mut done, mut failed) = (0, 0);
     for _ in 0..16 {
         if !g.fuel_left() {
             break;
@@ -230,25 +230,39 @@ pub(crate) fn radar(g: &mut Game) -> Result<()> {
         const GO: Area = (180, 890, 180, 50);
         let Ok(card) = g.wait_at_most(3, "the mission", |s| s.find("GO", GO).is_some()) else { continue };
         let at = card.find("GO", GO).context("lost")?.centre();
-        g.open_when(&card, at, "the world map", |s| s.place() == Place::World)?;
-        g.s.pause(Duration::from_secs(2))?;
-        // Rallies ("Team Up") and treasure need the alliance.
-        let Ok(menu) = g.target(&["Attack", "Team Up", "Gather", "Help"]) else { continue };
-        let fuel = g.fuel();
-        let direct = if menu.says("Ruins Exploration") { Some(("Gather", "start.pick.garbage")) } else { Some(("Help", "detect.event.help.start")) };
-        if let Some((label, reply)) = direct.filter(|(label, _)| menu.find(label, MENU).is_some()) {
-            g.press(&menu, label, MENU, &[reply], "Run a radar mission")?;
-            g.count("fuel", fuel - g.fuel());
-            done += 1;
-        } else if menu.find("Attack", MENU).is_some() && g.attack(&menu, "Run a radar mission")? {
-            done += 1;
+        match mission(g, &card, at) {
+            Ok(true) => {
+                done += 1;
+                g.achieved_last("Ran", format!("Ran {done} radar mission{}", if done == 1 { "" } else { "s" }));
+            }
+            Ok(false) => {}
+            // One that does not work is no reason to leave the others.
+            Err(e) if failed == 0 && !is_final(&e) => {
+                g.s.check_cancelled()?;
+                failed += 1;
+                g.remark(format!("One mission did not work: {e:#}"));
+            }
+            Err(e) => return Err(e),
         }
         g.s.pause(Duration::from_secs(1))?;
     }
-    if done > 0 {
-        g.achieved(format!("Ran {done} radar mission{}", if done == 1 { "" } else { "s" }));
-    }
     Ok(())
+}
+
+/// Runs the mission of this card. `false` if it is not one for a farm alone.
+fn mission(g: &mut Game, card: &Shot, go: (i32, i32)) -> Result<bool> {
+    g.open_when(card, go, "the world map", |s| s.place() == Place::World)?;
+    g.s.pause(Duration::from_secs(2))?;
+    // Rallies ("Team Up") and treasure need the alliance.
+    let Ok(menu) = g.target(&["Attack", "Team Up", "Gather", "Help"]) else { return Ok(false) };
+    let fuel = g.fuel();
+    let (label, reply) = if menu.says("Ruins Exploration") { ("Gather", "start.pick.garbage") } else { ("Help", "detect.event.help.start") };
+    if menu.find(label, MENU).is_some() {
+        g.press(&menu, label, MENU, &[reply], "Run a radar mission")?;
+        g.count("fuel", fuel - g.fuel());
+        return Ok(true);
+    }
+    Ok(menu.find("Attack", MENU).is_some() && g.attack(&menu, "Run a radar mission")?)
 }
 
 const PINS: Area = (85, 225, 370, 330);
@@ -285,17 +299,21 @@ pub(crate) fn of(text: &str) -> Option<(i64, i64)> {
 }
 
 /// Opens the search panel and picks what to look for.
-fn search_for(g: &mut Game, name: &str, swipe: bool) -> Result<()> {
+fn search_for(g: &mut Game, name: &str) -> Result<()> {
     const TILES: Area = (62, 668, 416, 28);
     let map = g.to_world()?;
     g.open_when(&map, SEARCH, "the search panel", |s| s.find("Search", SEARCH_BUTTON).is_some())?;
-    if swipe {
-        g.s.dev.swipe((420, 640), (120, 640), 900)?;
+    // It opens with the last choice in view, so the others can be on either side.
+    g.s.dev.swipe((120, 640), (440, 640), 700)?;
+    for _ in 0..4 {
         g.s.pause(Duration::from_secs(1))?;
+        if let Ok(shot) = g.wait_at_most(1, name, |s| s.find_name(name, TILES).is_some()) {
+            let at = shot.find_name(name, TILES).context("lost")?;
+            return g.tap((at.0, at.1 - 45));
+        }
+        g.s.dev.swipe((400, 640), (180, 640), 900)?;
     }
-    let shot = g.wait_for(name, |s| s.find(name, TILES).is_some())?;
-    let at = shot.find(name, TILES).context("lost")?.centre();
-    g.tap((at.0, at.1 - 45))
+    bail!("{name} is not in the search panel.")
 }
 
 const SEARCH_BUTTON: Area = (195, 895, 150, 40);
@@ -361,7 +379,7 @@ pub(crate) fn gather(g: &mut Game) -> Result<()> {
         let lack = |i: &usize| have[*i] / shares[*i].2 as f64;
         let Some(i) = (0..shares.len()).filter(|i| !nothing[*i]).min_by(|a, b| lack(a).total_cmp(&lack(b))) else { break };
         let (resource, place, _) = shares[i];
-        search_for(g, place, resource != Resource::Wood)?;
+        search_for(g, place)?;
         let mut lv = set_level(g, 99)?;
         while !found(g)? {
             if lv <= lowest {
@@ -434,7 +452,7 @@ pub(crate) fn open_event(g: &mut Game, city: &Shot, name: &str) -> Result<bool> 
     let mut shot = g.open_when(city, EVENTS, "the Event Center", |s| s.says("Full Preparedness") || s.says(name))?;
     const TABS: Area = (75, 930, 465, 28);
     for swipes in 0.. {
-        if let Some(tab) = shot.find(name, TABS).map(|l| l.centre()) {
+        if let Some(tab) = shot.find_name(name, TABS) {
             g.tap((tab.0, tab.1 - 25))?;
             return Ok(true);
         }
@@ -444,6 +462,9 @@ pub(crate) fn open_event(g: &mut Game, city: &Shot, name: &str) -> Result<bool> 
         g.s.dev.swipe((450, 910), (150, 910), 700)?;
         g.s.pause(Duration::from_secs(1))?;
         shot = g.look()?;
+        if shot.find_name(name, TABS).is_none() {
+            shot.look_closer()?;
+        }
     }
     Ok(false)
 }
@@ -458,7 +479,8 @@ pub(crate) fn furylord(g: &mut Game) -> Result<()> {
     while here(now_ms()) && g.today("attacks") < per_day && g.fuel() >= 10 && g.free_marches()? > 0 {
         let city = g.to_city()?;
         if !open_event(g, &city, "Furylord")? {
-            bail!("There is no Furylord tab in the Event Center.");
+            g.remark("The Furylord is not in the Event Center this week");
+            break;
         }
         const GO: Area = (180, 775, 180, 55);
         // Without the button it is not there, or already beaten.

@@ -63,6 +63,7 @@ fn lead_one(g: &mut Game) -> Result<Option<i64>> {
         let too_strong = match g.today("too strong") { 0 => 100, n => n };
         next_level(g.today("best"), too_strong)
     };
+    let mut missed = false;
     for _ in 0..12 {
         open_search(g, RALLIED)?;
         let mut level = set_level(g, want)?;
@@ -86,7 +87,17 @@ fn lead_one(g: &mut Game) -> Result<Option<i64>> {
             return Ok(None);
         }
         let short = resistance(&menu).filter(|(have, need)| have < need);
-        if short.is_none() && team_up(g, &menu, &format!("Start a rally on level {level} zombies"), true)? {
+        let started = match short {
+            Some(_) => Ok(false),
+            None => team_up(g, &menu, &format!("Start a rally on level {level} zombies"), true),
+        };
+        // The menu can close before the tap gets there. Looking for them again opens it anew.
+        if !missed && started.as_ref().is_err_and(|e| e.to_string().starts_with("Waited for the line-up")) {
+            missed = true;
+            want = level;
+            continue;
+        }
+        if started? {
             if fixed == 0 {
                 g.count("best", level - g.today("best"));
             }
@@ -209,7 +220,13 @@ fn lead_tyrant(g: &mut Game) -> Result<()> {
 /// Lets the game itself join the alliance's rallies, for 12 hours at a time and also while nobody is logged in.
 pub(crate) fn rallies(g: &mut Game) -> Result<()> {
     let alliance = g.alliance()?;
-    let shot = g.open(&alliance, "Wars", (70, 500, 190, 70), "Team Details")?;
+    // It opens with the tab that was used last.
+    const TEAM_UP: (i32, i32) = (305, 920);
+    let teams = Place::Other("Team Details".into());
+    let mut shot = g.open_when(&alliance, wars(&alliance), "the alliance's wars", |s| s.place() == teams || s.says("Conflict Intel"))?;
+    if shot.place() != teams {
+        shot = g.open_when(&shot, TEAM_UP, "the alliance's rallies", |s| s.place() == teams)?;
+    }
     let info = g.s.last("user.get.auto.join.team.info").clone();
     let left = |key: &str| info[key].as_i64().unwrap_or(0) - now_ms();
     let (rallies_left, tyrant_left) = (left("endTime"), left("allianceBossTime"));
@@ -220,6 +237,11 @@ pub(crate) fn rallies(g: &mut Game) -> Result<()> {
         tyrant(g)?;
     }
     Ok(())
+}
+
+/// The Wars button on the alliance's screen.
+fn wars(alliance: &Shot) -> (i32, i32) {
+    alliance.find("Wars", (70, 500, 190, 70)).map_or((165, 535), |l| l.centre())
 }
 
 /// Lets the strongest troop join rallies against the Tyrant while nobody is logged in; that holds for 20 days.

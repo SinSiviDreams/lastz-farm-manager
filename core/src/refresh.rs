@@ -2,6 +2,7 @@
 
 use crate::adb::Device;
 use crate::emulator::LdPlayer;
+use crate::screen::not_responding;
 use crate::session::Session;
 use crate::{client_key, ocr, play_store};
 use crate::settings::{data_dir, Settings};
@@ -238,8 +239,12 @@ fn login<'a>(
             }
             dev.close_ads();
             // Without text recognition a pop-up is not seen; the time limit still applies.
-            if let Some(found) = dev.screenshot_png().and_then(|png| ocr::read(&png)).ok().and_then(|l| trouble(&l)) {
+            let lines = dev.screenshot_png().and_then(|png| ocr::read(&png)).unwrap_or_default();
+            if let Some(found) = trouble(&lines) {
                 return Ok(found);
+            }
+            if let Some(wait) = not_responding(&lines) {
+                dev.tap(wait.0, wait.1)?;
             }
             next_look = Instant::now() + Duration::from_secs(10);
         }
@@ -284,7 +289,7 @@ mod tests {
     use super::*;
 
     fn says(lines: &[(i32, &str)]) -> &'static str {
-        let l: Vec<_> = lines.iter().map(|(y, t)| ocr::Line { text: t.to_string(), x: 0, y: *y, w: 9, h: 9 }).collect();
+        let l: Vec<_> = lines.iter().map(|(y, t)| ocr::Line { text: t.to_string(), x: 0, y: *y, w: 9, h: 9, words: vec![] }).collect();
         match trouble(&l) {
             Some(Login::WantsUpdate) => "update",
             Some(Login::Maintenance) => "maintenance",

@@ -41,8 +41,7 @@ pub(crate) fn arena(g: &mut Game) -> Result<()> {
     };
     g.to_city()?;
     let at = g.bring((arena.ground.0, arena.ground.1 - 12))?;
-    let city = g.look()?;
-    let brawl = g.open_building(&city, at, "Enter", "the arena", |s| s.says("Arena Brawl") || ready(s))?;
+    let brawl = g.open_building(at, "Enter", "the arena", |s| s.says("Arena Brawl") || ready(s))?;
     let mut hall = if ready(&brawl) {
         brawl
     } else {

@@ -212,10 +212,7 @@ const LEFT: Area = (105, 675, 165, 50);
 const RIGHT: Area = (275, 675, 165, 50);
 
 fn is_green(shot: &Shot, label: &str, area: Area) -> bool {
-    shot.find(label, area).is_some_and(|l| {
-        let (r, g, b) = shot.colour(l.x - 14, l.centre().1);
-        !shot.is_gold(l) && g > r && g > b + 40
-    })
+    shot.find(label, area).is_some_and(|l| shot.is_green(l))
 }
 
 /// Ends upgrades that are short enough for Sophia's free speed-up: a bubble with her face floats over them.
@@ -300,26 +297,34 @@ fn start_upgrades(g: &mut Game) -> Result<()> {
         };
         let Building { kind, uuid, level, ground } = sites[i].b.clone();
         let title = format!("{} {}", name(kind), level + 1);
-        g.to_city()?;
-        let at = g.bring(ground)?;
         let dialog = |s: &Shot| s.says("Requirements") && s.find("Upgrade", RIGHT).is_some();
-        let shot = match open_upgrade(g, at, &title, dialog) {
-            Ok(s) => s,
-            Err(e) if lost < 2 && e.to_string().starts_with("Waited for") => {
-                // Something stands in front of it, or it is somewhere else than expected.
-                g.remark(format!("The upgrade of {title} could not be opened"));
-                g.to_city()?;
-                sites[i].busy = true;
-                lost += 1;
-                continue;
+        let (mut shot, mut why) = (None, String::new());
+        for again in [false, true] {
+            if again { g.recentre()? } else { g.to_city()? };
+            let at = g.bring(ground)?;
+            match open_upgrade(g, at, &title, dialog) {
+                Ok(mut s) => {
+                    const NAME: Area = (120, 272, 300, 34);
+                    if s.find(name(kind), NAME).is_some() || s.look_closer()? && s.find(name(kind), NAME).is_some() {
+                        shot = Some(s);
+                        break;
+                    }
+                    why = format!("Another building stood in the way of {title}");
+                }
+                Err(e) if e.to_string().starts_with("Waited for") => why = format!("The upgrade of {title} could not be opened"),
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
-        };
-        if shot.find(name(kind), (120, 272, 300, 34)).is_none() {
-            g.remark(format!("Another building stood in the way of {title}"));
-            sites[i].busy = true;
-            continue;
         }
+        let Some(shot) = shot else {
+            // Something stands in front of it, or it is somewhere else than expected.
+            if lost == 2 {
+                bail!("{why}.");
+            }
+            g.remark(why);
+            sites[i].busy = true;
+            lost += 1;
+            continue;
+        };
         // Its price is known, too. Bonuses make it a little cheaper.
         let price = row(kind, level).context("lost")?.price();
         let shown = needs(&shot, (120, 490, 200, 125));
@@ -436,10 +441,24 @@ pub(crate) fn research(g: &mut Game) -> Result<()> {
     }
     let city = g.to_city()?;
     // The game's own proposal, marked with an orange thumb.
-    let tree = g.open_when(&city, (30, 237), "the recommended research", |s| s.thumbs_up().is_some())?;
-    let (x, y) = tree.thumbs_up().context("lost")?;
+    let tree = |s: &Shot| s.thumbs_up().is_some();
+    let mut shot = g.open_when(&city, (30, 237), "the recommended research", |s| tree(s) || s.says("Research Queue"))?;
+    // Finished research has to be collected in a list first.
+    const QUEUE: Area = (300, 290, 185, 130);
+    while !tree(&shot) {
+        shot = g.wait_for("the lab's list", |s| tree(s) || ["Complete", "Research"].iter().any(|b| s.find(b, QUEUE).is_some()))?;
+        if shot.find("Complete", QUEUE).is_some() {
+            g.press(&shot, "Complete", QUEUE, &["queue.finish"], "Collect the finished research")?;
+            g.achieved("Collected the finished research");
+            shot = g.wait_for("the lab to be free", |s| tree(s) || s.find("Research", QUEUE).is_some())?;
+        }
+        if let Some(at) = shot.find("Research", QUEUE).map(|l| l.centre()) {
+            shot = g.open_when(&shot, at, "the recommended research", tree)?;
+        }
+    }
+    let (x, y) = shot.thumbs_up().context("lost")?;
     let dialog = |s: &Shot| s.says("Cost") && s.find("Research", RIGHT).is_some();
-    let shot = g.open_when(&tree, (x + 42, y + 30), "the research", dialog)?;
+    let shot = g.open_when(&shot, (x + 42, y + 30), "the research", dialog)?;
     let title = shot.lines_in((205, 200, 250, 32)).next().map_or("a technology".into(), |l| l.text.clone());
     let mut price: Price = Vec::new();
     for (have, need) in needs(&shot, (120, 435, 200, 160)) {
