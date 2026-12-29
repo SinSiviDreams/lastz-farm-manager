@@ -4,7 +4,7 @@ use crate::actions::{held, is_final, Game, ARROW};
 use crate::now_ms;
 use crate::profile::Resource;
 use crate::schedule::{game_minutes, weekday};
-use crate::screen::{amount, Area, Place, Shot};
+use crate::screen::{amount, Area, Place, Shot, RADAR};
 use anyhow::{bail, Context, Result};
 use std::time::Duration;
 
@@ -13,7 +13,6 @@ pub(crate) const MIN: i64 = 60_000;
 const SHORT: i64 = 7 * MIN;
 /// The button under the thing that was tapped on the map.
 pub(crate) const MENU: Area = (190, 480, 160, 300);
-const RADAR: (i32, i32) = (30, 717);
 const SEARCH: (i32, i32) = (30, 776);
 /// What the game centres the map on.
 const CENTRE: (i32, i32) = (268, 462);
@@ -92,7 +91,13 @@ impl Game<'_, '_> {
             // What the game suggests for it, against what the whole farm has. A march is about a quarter of that.
             let needed = menu.lines_in((110, 420, 320, 150)).find_map(|l| l.text.split_once("Power:").and_then(|(_, n)| amount(n)));
             let easy = needed.zip(self.state.power).is_some_and(|(n, power)| n < power / 20);
-            let mut shot = self.open_when(menu, at, "the march screen", |s| s.find("March", MARCH).is_some())?;
+            let shot = self.open_when(menu, at, "the march screen", |s| s.find("March", MARCH).is_some())?;
+            let mut shot = self.pick_squad(shot)?;
+            if shot.squad_empty() {
+                self.s.dev.back()?;
+                self.no_troops();
+                return Ok(false);
+            }
             if !shot.says("Piece of Cake") && !(easy && menu.says("Defeat enemies to gather")) {
                 self.s.dev.back()?;
                 return Ok(false);
@@ -119,10 +124,11 @@ impl Game<'_, '_> {
         const THEIRS: Area = (325, 24, 95, 28);
         const LEFT: Area = (115, 895, 175, 42);
         for _ in 0..3 {
-            // The game may line up the last heroes by itself, which takes a moment. A tap would take them out again.
+            // The game may line up the last heroes by itself, which takes a moment. A tap would take them out again, so
+            // that their strength can't be read is not enough to go by.
             self.s.pause(Duration::from_secs(2))?;
             let shot = self.look()?;
-            if shot.number(OURS).unwrap_or(0) > 0 {
+            if shot.number(OURS).unwrap_or(0) > 0 || !shot.no_heroes() {
                 break;
             }
             if let Some(all) = shot.find("Select All", LEFT) {
@@ -136,7 +142,8 @@ impl Game<'_, '_> {
         }
         // The number counts up.
         self.s.pause(Duration::from_secs(1))?;
-        let shot = self.wait_for("the heroes to line up", |s| s.number(OURS).is_some_and(|n| n > 0))?;
+        let ready = |s: &Shot| s.number(OURS).is_some_and(|n| n > 0) && s.number(THEIRS).is_some();
+        let shot = self.wait_for("the strengths of both sides", ready)?;
         let (ours, theirs) = shot.number(OURS).zip(shot.number(THEIRS)).context("The strengths could not be read.")?;
         if ours < theirs * margin {
             self.tap(ARROW)?;
@@ -156,10 +163,45 @@ impl Game<'_, '_> {
         bail!("The fight did not end.")
     }
 
+    pub(crate) fn no_troops(&mut self) {
+        const WHY: &str = "Next to no troops at home, the others are out or wounded";
+        if !self.remarks.iter().any(|r| r == WHY) {
+            self.remark(WHY);
+        }
+    }
+
+    /// On the march screen: takes squad 2, or else 3. The game itself offers squad 1 first, which is to stay at home as long
+    /// as another one is there. Those that are out must not be touched, that would call them away from where they are.
+    /// One without troops is passed over for the next.
+    pub(crate) fn pick_squad(&mut self, mut shot: Shot) -> Result<Shot> {
+        let home: Vec<i32> = [2, 3, 1].into_iter().filter(|i| shot.squad_home(*i)).collect();
+        for squad in home {
+            if !shot.squad_chosen(squad) {
+                self.tap((501, 495 + 54 * (squad - 1)))?;
+                shot = match self.wait_at_most(4, "", |s| s.squad_chosen(squad)) {
+                    Ok(shot) => shot,
+                    Err(_) => return self.look(),
+                };
+            }
+            if !shot.squad_empty() {
+                break;
+            }
+        }
+        Ok(shot)
+    }
+
+    /// Presses March. The game asks first if a squad on its way back faster than usual would give that up, and if the way is
+    /// long, as it is to an alliance's mine.
+    pub(crate) fn press_march(&mut self, shot: &Shot, what: &str) -> Result<serde_json::Value> {
+        Ok(self.press_asked(shot, "March", MARCH, &["March Speedup will become invalid", "will take over 20 mins"], MARCHED, what)?.params)
+    }
+
     /// `stays`: how long gathering there takes, if the screen can't be read.
     fn march(&mut self, shot: &Shot, what: &str, stays: i64) -> Result<()> {
-        let gathering = shot.lines_in((160, 625, 80, 24)).find_map(|l| clock(&l.text)).unwrap_or(stays);
-        let r = self.press(shot, "March", MARCH, MARCHED, what)?.params;
+        // The second place is that for an alliance's mine.
+        let time = |y| shot.lines_in((160, y, 80, 24)).find_map(|l| clock(&l.text));
+        let gathering = time(625).or(time(580)).unwrap_or(stays);
+        let r = self.press_march(shot, what)?;
         let time = |k: &str| r[k].as_i64().unwrap_or(0);
         let way = (time("endTime") - time("startTime")).max(0);
         self.sent.push(now_ms() + 2 * way + gathering + 15_000);
@@ -188,8 +230,11 @@ pub(crate) fn radar(g: &mut Game) -> Result<()> {
     // Claiming scores in the alliance duel on Monday and Friday.
     let scores = matches!(weekday(now_ms()), 0 | 4);
     let there = |s: &Shot| stored(s).is_some();
-    let city = g.to_city()?;
-    let mut shot = g.open_when(&city, RADAR, "the radar", there)?;
+    let Some((city, at)) = g.side(&RADAR)? else {
+        g.remark("This base shows no button for the radar");
+        return Ok(());
+    };
+    let mut shot = g.open_when(&city, at, "the radar", there)?;
     if radar.finished > 0 {
         let (n, max) = stored(&shot).context("lost")?;
         const BUTTON: Area = (180, 885, 180, 60);
@@ -220,8 +265,8 @@ pub(crate) fn radar(g: &mut Game) -> Result<()> {
             break;
         }
         if !there(&g.look()?) {
-            let city = g.to_city()?;
-            g.open_when(&city, RADAR, "the radar", there)?;
+            let Some((city, at)) = g.side(&RADAR)? else { break };
+            g.open_when(&city, at, "the radar", there)?;
         }
         // News about allies' help covers some of it at first.
         g.s.pause(Duration::from_secs(2))?;
@@ -286,15 +331,39 @@ fn mission(g: &mut Game, card: &Shot, go: (i32, i32)) -> Result<bool> {
     g.open_when(card, go, "the world map", |s| s.place() == Place::World)?;
     g.s.pause(Duration::from_secs(2))?;
     // Rallies ("Team Up") and treasure need the alliance.
-    let Ok(menu) = g.target(&["Attack", "Team Up", "Gather", "Help"]) else { return Ok(false) };
+    let buttons = ["Attack", "Team Up", "Gather", "Help"];
+    // The map can take long to load. A tap on it before the menu is there may open what stands next to the target.
+    let _ = g.wait_at_most(8, "", |s| buttons.iter().any(|b| s.find(b, MENU).is_some()));
+    let Ok(menu) = g.target(&buttons) else { return Ok(false) };
+    // Every ally's base has a Help button, but only that of the ally in question is about the mission.
+    let allies = helped(g.s.last("get.detect.info"));
+    if menu.says("Kills") && place_in(&menu).is_some_and(|at| !allies.contains(&at)) {
+        return Ok(false);
+    }
     let fuel = g.fuel();
     let (label, reply) = if menu.says("Ruins Exploration") { ("Gather", "start.pick.garbage") } else { ("Help", "detect.event.help.start") };
     if menu.find(label, MENU).is_some() {
-        g.press(&menu, label, MENU, &[reply], "Run a radar mission")?;
+        // A round button without a price; what looks like gold beside its word is the map, such as the glow of a base.
+        g.press_free(&menu, label, MENU, &[reply], "Run a radar mission")?;
         g.count("fuel", fuel - g.fuel());
         return Ok(true);
     }
     Ok(menu.find("Attack", MENU).is_some() && g.attack(&menu, "Run a radar mission")?)
+}
+
+/// Where the allies are that the radar's open missions ask to help.
+fn helped(radar: &serde_json::Value) -> Vec<(i64, i64)> {
+    let open = radar["events"].as_array().into_iter().flatten().filter(|e| e["state"] == 0);
+    open.filter_map(|e| e["helpInfo"]["pointId"].as_i64()).map(|p| (p % 1000 - 1, p / 1000)).collect()
+}
+
+/// The place in the menu of a base: "(X:420 Y:328)".
+fn place_in(menu: &Shot) -> Option<(i64, i64)> {
+    menu.lines_in((300, 355, 135, 30)).find_map(|l| {
+        let (x, y) = l.text.split_once(['Y', 'y'])?;
+        let number = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>().parse().ok();
+        Some((number(x)?, number(y)?))
+    })
 }
 
 const PINS: Area = (85, 225, 370, 400);
@@ -351,14 +420,18 @@ fn search_for(g: &mut Game, name: &str) -> Result<()> {
 const SEARCH_BUTTON: Area = (195, 895, 150, 40);
 
 fn level(s: &Shot) -> Option<i64> {
-    s.lines_in((100, 818, 340, 26)).find_map(|l| l.text.to_lowercase().replace(['l', 'i'], "1").split_once("v")?.1.trim_matches(['.', ' ', ',']).parse().ok())
+    const SLIDER: Area = (100, 818, 340, 26);
+    // Looked for by name as well, so that it is read again more closely if it was missed.
+    s.find("Lv.", SLIDER);
+    s.lines_in(SLIDER).find_map(|l| l.text.to_lowercase().replace(['l', 'i'], "1").split_once("v")?.1.trim_matches(['.', ' ', ',']).parse().ok())
 }
 
 /// Moves the level slider to `want`, or as far as it goes. Returns the level it shows.
 pub(crate) fn set_level(g: &mut Game, want: i64) -> Result<i64> {
     const LESS: (i32, i32) = (127, 859);
     const MORE: (i32, i32) = (412, 859);
-    let mut now = level(&g.look()?).context("The level could not be read.")?;
+    let read = |g: &mut Game| g.wait_at_most(5, "", |s| level(s).is_some()).ok().and_then(|s| level(&s)).context("The level could not be read.");
+    let mut now = read(g)?;
     for _ in 0..8 {
         let d = want - now;
         if d == 0 {
@@ -370,7 +443,7 @@ pub(crate) fn set_level(g: &mut Game, want: i64) -> Result<i64> {
             g.s.pause(Duration::from_millis(120))?;
         }
         g.s.pause(Duration::from_millis(600))?;
-        let next = level(&g.look()?).context("The level could not be read.")?;
+        let next = read(g)?;
         if next == now {
             break;
         }
@@ -395,6 +468,62 @@ pub(crate) const GATHERED: [(Resource, &str, &str); 4] = [
     (Resource::Zent, "zent", "Mining Zone"),
 ];
 
+/// Presses Gather on the open menu and sends a squad. Returns how much it can carry, or nothing if there are no troops.
+fn send_gathering(g: &mut Game, menu: &Shot, what: &str) -> Result<Option<f64>> {
+    let at = menu.find("Gather", MENU).context("The Gather button is not there.")?.centre();
+    let shot = g.open_when(menu, (at.0, at.1 - 28), "the march screen", |s| s.find("March", MARCH).is_some())?;
+    let shot = g.pick_squad(shot)?;
+    // A handful is not worth the way.
+    if shot.squad_empty() {
+        g.no_troops();
+        return Ok(None);
+    }
+    let load = shot.number((255, 625, 80, 24)).or_else(|| shot.number((255, 580, 80, 24)));
+    g.march(&shot, what, 120 * MIN)?;
+    Ok(Some(load.unwrap_or(3_000_000) as f64))
+}
+
+/// Where the coordinates of the alliance's building in this row of the list are. Those that are not built have none.
+fn building_place(list: &Shot, y: i32) -> Option<(i32, i32)> {
+    let digits = |t: &str| t.chars().any(|c| c.is_ascii_digit());
+    let is_place = |t: &str| t.contains('(') && t.split_once(',').is_some_and(|(x, y)| digits(x) && digits(y));
+    list.lines_in((370, y - 14, 105, 28)).find(|l| is_place(&l.text)).map(|l| l.centre())
+}
+
+/// Whether the alliance's building in this row of the list is still being built.
+fn under_construction(list: &Shot, y: i32) -> bool {
+    list.find("Constructing", (195, y + 70, 140, 30)).is_some()
+}
+
+/// Sends a squad to the alliance's mine, the scarcer one if there are two. Returns which of the shares it is for and how
+/// much it brings, or nothing if there is no such mine.
+fn gather_at_mine(g: &mut Game, shares: &[(Resource, &str, i64)], have: &[f64]) -> Result<Option<(usize, f64)>> {
+    const BUILDINGS: Area = (285, 665, 190, 60);
+    const MINES: (i32, i32) = (130, 915);
+    let mines = Place::Other("Alliance Mines".into());
+    let alliance = g.alliance()?;
+    let at = alliance.find("Alliance Buildings", BUILDINGS).map_or((408, 692), |l| l.centre());
+    let mut list = g.open_when(&alliance, at, "the alliance's buildings", |s| s.place() == mines || s.says("Alliance Center"))?;
+    if list.place() != mines {
+        list = g.open_when(&list, MINES, "the alliance's mines", |s| s.place() == mines)?;
+    }
+    let row = |r: Resource| list.find(&format!("Alliance {}", r.title()), (200, 100, 180, 760)).map(|l| l.centre().1);
+    let built = (0..shares.len()).filter_map(|i| Some((i, building_place(&list, row(shares[i].0)?)?)));
+    let lack = |i: usize| have[i] / shares[i].2 as f64;
+    let Some((i, at)) = built.min_by(|a, b| lack(a.0).total_cmp(&lack(b.0))) else {
+        g.remark("The alliance has no mine at the moment");
+        return Ok(None);
+    };
+    if row(shares[i].0).is_some_and(|y| under_construction(&list, y)) {
+        g.remark("The alliance's mine is still being built");
+        return Ok(None);
+    }
+    g.open_when(&list, at, "the world map", |s| s.place() == Place::World)?;
+    g.s.pause(Duration::from_secs(2))?;
+    let menu = g.target(&["Gather"])?;
+    Ok(send_gathering(g, &menu, &format!("Gather {} at the alliance's mine", shares[i].0.title()))?.map(|load| (i, load)))
+}
+
 pub(crate) fn gather(g: &mut Game) -> Result<()> {
     let keep_free: usize = g.option("free").parse().unwrap_or(0);
     let lowest: i64 = g.option("level").parse().unwrap_or(4);
@@ -404,9 +533,32 @@ pub(crate) fn gather(g: &mut Game) -> Result<()> {
         .map(|(r, _, _)| (held(g.state, *r).unwrap_or(0) + if g.option("balance") == "all" { g.elsewhere(*r) } else { 0 }) as f64)
         .collect();
     let mut nothing = vec![false; shares.len()];
+    let (mut mine, mut at_mine) = (g.wants("alliance"), 0);
     // One has to be there when the Tyrant comes.
     let keep_free = if g.tyrant().is_some_and(|(from, _)| from - now_ms() < 4 * 60 * MIN) { keep_free.max(1) } else { keep_free };
     while g.free_marches()? > keep_free {
+        if mine {
+            match gather_at_mine(g, &shares, &have) {
+                Ok(Some((i, load))) => {
+                    at_mine += 1;
+                    g.achieved_last("Gathering with", format!("Gathering with {at_mine} squad{} at the alliance's mine", if at_mine == 1 { "" } else { "s" }));
+                    have[i] += load;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) if !is_final(&e) => {
+                    g.s.check_cancelled()?;
+                    // A squad that is there already may be all the game allows.
+                    if at_mine == 0 {
+                        g.remark(format!("The alliance's mine could not be used: {e:#}"));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            // The rest gathers on the map.
+            mine = false;
+            continue;
+        }
         // What there is least of, for its share.
         let lack = |i: &usize| have[*i] / shares[*i].2 as f64;
         let Some(i) = (0..shares.len()).filter(|i| !nothing[*i]).min_by(|a, b| lack(a).total_cmp(&lack(b))) else { break };
@@ -426,17 +578,9 @@ pub(crate) fn gather(g: &mut Game) -> Result<()> {
             continue;
         }
         let menu = g.target(&["Gather"])?;
-        let at = menu.find("Gather", MENU).context("lost")?.centre();
-        let shot = g.open_when(&menu, (at.0, at.1 - 28), "the march screen", |s| s.find("March", MARCH).is_some())?;
-        // Troops / room for them.
-        if shot.fraction((180, 560, 210, 50)).is_some_and(|(troops, _)| troops == 0) {
-            g.remark("No troops left to send gathering");
-            break;
-        }
-        let load = shot.number((255, 625, 80, 24));
-        g.march(&shot, &format!("Gather {} at a level {lv} {place}", resource.title()), 120 * MIN)?;
+        let Some(load) = send_gathering(g, &menu, &format!("Gather {} at a level {lv} {place}", resource.title()))? else { break };
         g.achieved(format!("Gathering {} at level {lv}", resource.title()));
-        have[i] += load.unwrap_or(3_000_000) as f64;
+        have[i] += load;
         g.s.pause(Duration::from_secs(1))?;
     }
     Ok(())
@@ -529,6 +673,11 @@ pub(crate) fn furylord(g: &mut Game) -> Result<()> {
             g.count("attacks", per_day);
             break;
         };
+        let line_up = g.pick_squad(line_up)?;
+        if line_up.squad_empty() {
+            g.no_troops();
+            break;
+        }
         g.march(&line_up, "Attack the Furylord", 60_000)?;
         g.count("attacks", 1);
         attacks += 1;
@@ -548,6 +697,43 @@ pub(crate) const EVENTS: (i32, i32) = (503, 72);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finds_the_ally_to_help() {
+        let radar = serde_json::json!({"events": [{"state": 0, "helpInfo": {"pointId": 328421}}, {"state": 1, "helpInfo": {"pointId": 306423}}, {"state": 0}]});
+        assert_eq!(super::helped(&radar), [(420, 328)]);
+        let Ok(png) = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../research/screens/fail_vm3-help.png")) else { return };
+        assert_eq!(super::place_in(&crate::screen::Shot::new(png).unwrap()), Some((420, 328)));
+    }
+
+    #[test]
+    fn reads_a_level_that_was_missed() {
+        let Ok(png) = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../research/screens/fail_vm5-level.png")) else { return };
+        let mut shot = crate::screen::Shot::new(png).unwrap();
+        assert!(super::level(&shot).is_some() || shot.look_closer().unwrap());
+        assert_eq!(super::level(&shot), Some(41));
+    }
+
+    #[test]
+    fn knows_the_way_to_a_mine() {
+        let shot = |n: &str| crate::screen::Shot::new(std::fs::read(format!("{}/../research/screens/{n}.png", env!("CARGO_MANIFEST_DIR"))).ok()?).ok();
+        let (Some(list), Some(march), Some(ask)) = (shot("alliance_mine_wood"), shot("mine_march"), shot("ask_long_march")) else { return };
+        assert_eq!([132, 297].map(|y| super::building_place(&list, y).is_some()), [true, false]);
+        assert_eq!((march.fraction((130, 500, 310, 150)), march.number((255, 580, 80, 24))), (Some((10, 2270)), Some(39_440)));
+        assert!(march.squad_chosen(2) && march.squad_home(2) && ask.says("will take over 20 mins"));
+        assert!(ask.find("Confirm", (90, 520, 175, 65)).is_some());
+    }
+
+    #[test]
+    fn finds_the_alliances_buildings() {
+        let shot = |n: &str| crate::screen::Shot::new(std::fs::read(format!("{}/../research/screens/{n}.png", env!("CARGO_MANIFEST_DIR"))).ok()?).ok();
+        let (Some(centers), Some(mines)) = (shot("alliance_centers"), shot("alliance_mines_none")) else { return };
+        assert_eq!([128, 328, 528].map(|y| super::building_place(&centers, y).is_some()), [true; 3]);
+        assert_eq!([132, 297].map(|y| super::building_place(&mines, y)), [None, None]);
+        assert_eq!(mines.find("Alliance Food", (200, 100, 180, 760)).map(|l| l.centre().1), Some(297));
+        let (Some(site), Some(built)) = (shot("alliance_mine_constructing"), shot("alliance_mine_wood")) else { return };
+        assert_eq!([&site, &built].map(|s| super::under_construction(s, 132)), [true, false]);
+    }
+
     #[test]
     fn reads_clocks() {
         assert_eq!((super::clock("00:02:58"), super::clock("5h4m")), (Some(178_000), None));

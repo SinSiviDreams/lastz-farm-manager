@@ -66,6 +66,11 @@ impl Device {
         self.shell(&format!("pidof {PACKAGE}")).is_ok_and(|s| !s.is_empty())
     }
 
+    /// Whether Android answers and says that the game is gone. When it does not answer, nothing is known.
+    pub fn game_closed(&self) -> bool {
+        self.shell(&format!("pidof {PACKAGE} || echo gone")).is_ok_and(|s| s.trim() == "gone")
+    }
+
     pub fn game_installed(&self) -> bool {
         self.shell(&format!("pm path {PACKAGE}")).is_ok_and(|s| s.contains("package:"))
     }

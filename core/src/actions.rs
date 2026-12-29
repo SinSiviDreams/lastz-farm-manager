@@ -10,7 +10,7 @@
 use crate::base;
 use crate::now_ms;
 use crate::profile::{Mode, Profile, Resource, TaskOptions};
-use crate::screen::{not_responding, Area, Place, Shot, ANYWHERE};
+use crate::screen::{not_responding, Area, Place, Shot, SideButton, ANYWHERE, TRUCKS};
 use crate::session::Session;
 use crate::sfs::Message;
 use crate::state::FarmState;
@@ -57,6 +57,16 @@ impl std::fmt::Display for Alarm {
 }
 impl std::error::Error for Alarm {}
 
+/// The game shut down by itself in the middle of a task, as it sometimes does. Logging in again is all that helps.
+#[derive(Debug)]
+pub(crate) struct GameClosed;
+impl std::fmt::Display for GameClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The game closed by itself.")
+    }
+}
+impl std::error::Error for GameClosed {}
+
 const SHIELDED: &str = "shield until";
 const TYRANT_FROM: &str = "tyrant from";
 const TYRANT_UNTIL: &str = "tyrant until";
@@ -79,7 +89,7 @@ pub struct Game<'g, 's> {
     say: &'g dyn Fn(&str),
     /// What was achieved by the task now running.
     pub done: Vec<String>,
-    remarks: Vec<String>,
+    pub(crate) remarks: Vec<String>,
     /// What the farm has, as of the last answer that said so, also one to an earlier task.
     stock: &'g mut BTreeMap<Resource, i64>,
     spent: BTreeMap<Resource, i64>,
@@ -169,11 +179,16 @@ impl Game<'_, '_> {
             self.s.listen(Duration::ZERO)?;
             self.s.dev.close_ads();
             let shot = Shot::new(self.s.dev.screenshot_png()?)?;
-            let Some(wait) = not_responding(&shot.lines) else { return Ok(shot) };
-            self.s.dev.tap(wait.0, wait.1)?;
-            self.s.pause(Duration::from_secs(3))?;
+            if let Some(wait) = not_responding(&shot.lines) {
+                self.s.dev.tap(wait.0, wait.1)?;
+                self.s.pause(Duration::from_secs(3))?;
+            } else if let Some(at) = shot.announcement() {
+                self.tap(at)?;
+            } else {
+                return Ok(shot);
+            }
         }
-        bail!("The game stopped responding.")
+        bail!("The game stopped responding, or something covers it.")
     }
 
     /// A tap that only moves between screens or closes something.
@@ -219,9 +234,13 @@ impl Game<'_, '_> {
                     *self.view = (0.0, 0.0);
                 }
                 (_, Some(x)) => self.tap(x)?,
+                _ if shot.find("Tap to close", (150, 800, 240, 150)).is_some() => self.tap((270, 916))?,
                 _ => {
                     self.s.dev.back()?;
                     self.s.pause(SETTLE)?;
+                    if self.s.dev.game_closed() {
+                        return Err(GameClosed.into());
+                    }
                     // Some screens only close by their own arrow.
                     let now = self.look()?;
                     if now.place() == shot.place() && now.has_arrow() {
@@ -231,6 +250,25 @@ impl Game<'_, '_> {
             }
         }
         bail!("The way back to the base was not found.")
+    }
+
+    /// The base with this button at its left, and where that is. Nothing if this base does not have it now; that takes seeing
+    /// the others without it twice, because news can cover the base at any time.
+    pub(crate) fn side(&mut self, icon: &SideButton) -> Result<Option<(Shot, (i32, i32))>> {
+        let mut without = 0;
+        for _ in 0..4 {
+            self.to_city()?;
+            if let Ok(shot) = self.wait_at_most(4, "", |s| s.place() == Place::City && s.side_button(icon).is_some()) {
+                let at = shot.side_button(icon).context("lost")?;
+                return Ok(Some((shot, at)));
+            }
+            let shot = self.look()?;
+            without += (shot.place() == Place::City && shot.side_button(&TRUCKS).is_some()) as i32;
+            if without == 2 {
+                return Ok(None);
+            }
+        }
+        bail!("The buttons at the left of the base could not be seen.")
     }
 
     /// Goes to the world map and back. That puts the base exactly where it was after login, however far off the count of
@@ -266,8 +304,26 @@ impl Game<'_, '_> {
     /// The same, for a screen that is recognised by something else than its title.
     pub fn open_when(&mut self, from: &Shot, at: (i32, i32), what: &str, there: impl Fn(&Shot) -> bool) -> Result<Shot> {
         let before = from.place();
-        for _ in 0..2 {
-            self.tap(at)?;
+        let mut told: Option<String> = None;
+        let mut waits = 3;
+        let mut tries = 0;
+        while tries < 2 {
+            tries += 1;
+            if tries == 1 {
+                self.tap(at)?;
+            } else {
+                // The game says why it ignored a tap, but only from half a second after it until one more has passed.
+                self.s.dev.tap(at.0, at.1)?;
+                self.s.pause(Duration::from_millis(600))?;
+                let now = self.look()?;
+                told = now.message_since(from).filter(|_| now.place() == before).or(told);
+                // A squad that should be back by now is still on its last steps.
+                if waits > 0 && told.as_ref().is_some_and(|t| t.contains("march queues")) {
+                    (waits, tries, told) = (waits - 1, 1, None);
+                    self.s.pause(Duration::from_secs(20))?;
+                    continue;
+                }
+            }
             // A tap is lost when another screen is still closing. If nothing at all happened, it can be repeated.
             match self.wait_at_most(5, what, &there) {
                 Ok(shot) => return Ok(shot),
@@ -275,7 +331,8 @@ impl Game<'_, '_> {
                 Err(_) => break,
             }
         }
-        self.wait_at_most(5, what, there)
+        let end = self.wait_at_most(5, what, there);
+        end.map_err(|e| if let Some(t) = told { anyhow!("{e:#} The screen said: \"{t}\".") } else { e })
     }
 
     /// Closes the "Congratulations!" screen that shows what was won. It can take a moment to come up.
@@ -318,13 +375,17 @@ impl Game<'_, '_> {
     /// Moves the view until this point of the base (as seen after login) is not covered by buttons, and returns where it
     /// is now.
     pub fn bring(&mut self, point: (i32, i32)) -> Result<(i32, i32)> {
+        self.bring_where(point, base::uncovered)
+    }
+
+    pub(crate) fn bring_where(&mut self, point: (i32, i32), good: fn((i32, i32)) -> bool) -> Result<(i32, i32)> {
         // Every movement is measured with a small error, so a new one starts from the known position.
-        if *self.view != (0.0, 0.0) && !base::uncovered(base::shifted(point, *self.view)) {
+        if *self.view != (0.0, 0.0) && !good(base::shifted(point, *self.view)) {
             self.recentre()?;
         }
         for _ in 0..6 {
             let now = base::shifted(point, *self.view);
-            if base::uncovered(now) {
+            if good(now) {
                 return Ok(now);
             }
             let step = |from: i32, to: i32, max: i32| (to - from).clamp(-max, max);
@@ -403,9 +464,23 @@ impl Game<'_, '_> {
         let button = shot.find(label, area).with_context(|| format!("The \"{label}\" button is not there."))?;
         // Some free things are sold for "Free" in a shop where every button is gold.
         if shot.is_gold(button) && label != "Free" {
-            return Err(Alarm(format!("\"{label}\" is a gold button, which means it costs diamonds. It was not pressed.")).into());
+            let shot = self.not_gold(label, area)?;
+            return self.press_free(&shot, label, area, replies, what);
         }
         self.press_free(shot, label, area, replies, what)
+    }
+
+    /// For a button that looks gold. Sparks and coins fly over the screen after some actions, so it only counts if it stays
+    /// that way. Returns the screen on which it is not gold.
+    fn not_gold(&mut self, label: &str, area: Area) -> Result<Shot> {
+        for _ in 0..5 {
+            self.s.pause(Duration::from_millis(700))?;
+            let shot = self.look()?;
+            if shot.find(label, area).is_some_and(|b| !shot.is_gold(b)) {
+                return Ok(shot);
+            }
+        }
+        Err(Alarm(format!("\"{label}\" is a gold button, which means it costs diamonds. It was not pressed.")).into())
     }
 
     /// [`Game::press`] for the few gold buttons that are known to cost nothing.
@@ -429,30 +504,45 @@ impl Game<'_, '_> {
         Ok(reply)
     }
 
-    /// [`Game::press`] for a button after which the game may ask something first. Only this `question` is confirmed.
-    pub fn press_asked(&mut self, shot: &Shot, label: &str, area: Area, question: &str, replies: &[&str], what: &str) -> Result<()> {
+    /// [`Game::press`] for a button after which the game may ask something first. Only these `questions` are confirmed.
+    pub fn press_asked(&mut self, shot: &Shot, label: &str, area: Area, questions: &[&str], replies: &[&str], what: &str) -> Result<Message> {
         let button = shot.find(label, area).with_context(|| format!("The \"{label}\" button is not there."))?;
+        let mut at = button.centre();
         if shot.is_gold(button) {
-            return Err(Alarm(format!("\"{label}\" is a gold button, which means it costs diamonds. It was not pressed.")).into());
+            let shot = self.not_gold(label, area)?;
+            at = shot.find(label, area).context("lost")?.centre();
         }
-        let at = button.centre();
         if self.mode != Mode::Act {
             return Err(Rehearsed(what.into()).into());
         }
         (self.say)(what);
         self.s.forget()?;
         self.s.dev.tap(at.0, at.1)?;
-        for _ in 0..8 {
-            if self.s.reply(replies, Duration::from_secs(1))?.is_some() {
-                return Ok(());
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut told = None;
+        while Instant::now() < end {
+            // If the game says why not, that is there for about a second.
+            if let Some(reply) = self.s.reply(replies, Duration::from_millis(600))? {
+                self.take_stock(&reply.params);
+                return Ok(reply);
             }
+            let before = shot;
             let shot = self.look()?;
-            if shot.says(question) {
-                self.press_free(&shot, "Confirm", (90, 535, 175, 50), replies, what)?;
-                return Ok(());
+            told = told.or_else(|| shot.message_since(before));
+            if questions.iter().any(|q| shot.says(q)) {
+                // There can be one after the other.
+                let confirm = shot.find("Confirm", (90, 520, 175, 65)).context("The question has no Confirm.")?.centre();
+                self.tap(confirm)?;
             }
         }
-        bail!("\"{label}\" was pressed, but the server did not confirm it.")
+        if let Some(asked) = self.look()?.question() {
+            bail!("\"{label}\" was pressed, and the game asked something new: \"{asked}\"");
+        }
+        if let Some(told) = told {
+            bail!("\"{label}\" was pressed, but the server did not confirm it. The screen said: \"{told}\".");
+        }
+        let heard = self.s.heard().join(", ");
+        bail!("\"{label}\" was pressed, but the server did not confirm it. It sent: {}.", if heard.is_empty() { "nothing" } else { &heard })
     }
 
     pub fn achieved(&mut self, what: impl Into<String>) {
@@ -576,13 +666,19 @@ fn stock_in(answer: &Value) -> Vec<(Resource, i64)> {
     named.chain(added).collect()
 }
 
+/// Whether an amount can be shown like this. "1.3M" stands for anything up to 1.4M.
+pub(crate) fn agrees(real: i64, shown: i64) -> bool {
+    let step = [1_000_000_000, 1_000_000, 1_000].into_iter().find(|n| shown >= *n).map_or(0, |n| n / 10);
+    (real - shown).abs() as f64 <= (shown as f64 * 0.03).max(step as f64)
+}
+
 /// Tells by the amounts the farm has which resources these prices ("needed/available") are in.
 fn match_prices(prices: &[(i64, i64)], has: impl Fn(Resource) -> i64) -> Option<Vec<(Resource, i64)>> {
     let mut left = Resource::ALL.to_vec();
     let mut out = Vec::new();
     for &(need, have) in prices {
-        let off = |r: &Resource| (has(*r) - have).abs() as f64 / have.max(1) as f64;
-        let i = (0..left.len()).min_by(|a, b| off(&left[*a]).total_cmp(&off(&left[*b]))).filter(|i| off(&left[*i]) < 0.03)?;
+        let off = |r: &Resource| (has(*r) - have).abs();
+        let i = (0..left.len()).min_by_key(|i| off(&left[*i])).filter(|i| agrees(has(left[*i]), have))?;
         out.push((left.remove(i), need));
     }
     Some(out)
@@ -657,8 +753,13 @@ pub fn run(
             tally: &mut tally,
             elsewhere: &elsewhere,
         };
-        let result = task.run(&mut g).and_then(|()| check_diamonds(&mut g, &mut diamonds));
+        let mut result = task.run(&mut g).and_then(|()| check_diamonds(&mut g, &mut diamonds));
         g.s.check_cancelled()?;
+        // Whatever it was waiting for then, this is the reason.
+        let closed = result.as_ref().is_err_and(|e| !e.is::<Alarm>() && !e.is::<Rehearsed>()) && g.s.dev.game_closed();
+        if closed {
+            result = Err(GameClosed.into());
+        }
         let done = std::mem::take(&mut g.done);
         let remarks = std::mem::take(&mut g.remarks);
         let all = |last: Option<String>| done.iter().chain(&remarks).cloned().chain(last).collect::<Vec<_>>().join("; ");
@@ -687,6 +788,10 @@ pub fn run(
         if gone {
             // Closed by hand, for example. That says nothing about the tasks, so it does not count against the farm.
             bail!("The connection to the emulator was lost while the app was busy with: {}.", task.title());
+        }
+        if closed {
+            // No fault of the task either.
+            return Err(GameClosed.into());
         }
         failures = if outcome == Outcome::Failed { failures + 1 } else { 0 };
         if failures == 2 {
@@ -757,5 +862,6 @@ mod tests {
         let has = |r| match r { Resource::Food => 1_000, Resource::Wood => 2_000, _ => 0 };
         assert_eq!(match_prices(&[(10, 1_990), (20, 1_001)], has), Some(vec![(Resource::Wood, 10), (Resource::Food, 20)]));
         assert_eq!(match_prices(&[(10, 1_500)], has), None);
+        assert!(agrees(1_393_000, 1_300_000) && !agrees(1_450_000, 1_300_000) && agrees(67_940_000, 67_900_000));
     }
 }

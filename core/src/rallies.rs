@@ -1,7 +1,7 @@
 //! Rallies: joining those of the alliance, and starting them against the big zombies and the Tyrant.
 
 use crate::actions::{Game, SETTLE};
-use crate::marches::{clock, found, of, open_event, open_search, resistance, set_level, MARCH, MARCHED, MENU, MIN, RALLIED};
+use crate::marches::{clock, found, of, open_event, open_search, resistance, set_level, MARCH, MENU, MIN, RALLIED};
 use crate::now_ms;
 use crate::schedule::game_clock;
 use crate::screen::{Area, Place, Shot};
@@ -92,10 +92,21 @@ fn lead_one(g: &mut Game) -> Result<Option<i64>> {
             None => team_up(g, &menu, &format!("Start a rally on level {level} zombies"), true),
         };
         // The menu can close before the tap gets there. Looking for them again opens it anew.
-        if !missed && started.as_ref().is_err_and(|e| e.to_string().starts_with("Waited for the line-up")) {
+        if let Some(why) = started.as_ref().err().map(|e| e.to_string()).filter(|e| e.starts_with("Waited for the line-up")) {
+            if missed {
+                g.remark(format!("The game did not let another rally start. {why}"));
+                return Ok(None);
+            }
             missed = true;
             want = level;
+            // Squads that are nearly back may be the reason.
+            g.s.pause(Duration::from_secs(20))?;
             continue;
+        }
+        if started.as_ref().is_err_and(|e| e.to_string() == NO_TROOPS) {
+            // That says nothing about how strong the zombies are.
+            g.no_troops();
+            return Ok(None);
         }
         if started? {
             if fixed == 0 {
@@ -126,10 +137,17 @@ fn team_up_button(menu: &Shot) -> Option<(i32, i32)> {
     menu.find("Team Up", MENU).map(|l| (l.centre().0, l.centre().1 - 28)).or(menu.map_button())
 }
 
+const NO_TROOPS: &str = "No troops left for a rally.";
+
 /// Presses Team Up on the open menu and sends the first troop. With `easy`, only if the game says it would win alone.
 fn team_up(g: &mut Game, menu: &Shot, what: &str, easy: bool) -> Result<bool> {
     let at = team_up_button(menu).context("The Team Up button is not there.")?;
     let mut shot = g.open_when(menu, at, "the line-up for the rally", |s| s.find("March", MARCH).is_some() && ["1m", "5m", "10m", "30m"].iter().any(|t| s.find(t, TIMES).is_some()))?;
+    shot = g.pick_squad(shot)?;
+    if shot.squad_empty() {
+        g.s.dev.back()?;
+        bail!(NO_TROOPS);
+    }
     if easy {
         // The troops fly across the words at first.
         for _ in 0..3 {
@@ -151,7 +169,7 @@ fn team_up(g: &mut Game, menu: &Shot, what: &str, easy: bool) -> Result<bool> {
         shot = g.wait_for("the line-up for the rally", |s| s.find("March", MARCH).is_some())?;
     }
     let way = shot.lines_in((160, 620, 180, 24)).find_map(|l| clock(&l.text)).unwrap_or(MIN);
-    let r = g.press(&shot, "March", MARCH, MARCHED, what)?.params;
+    let r = g.press_march(&shot, what)?;
     let leaves = r["endTime"].as_i64().unwrap_or(now_ms() + 5 * MIN);
     // Allies may arrive a little later, and the fight takes some seconds.
     g.sent.push(leaves + 2 * way + 40_000);

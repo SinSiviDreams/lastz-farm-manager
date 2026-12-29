@@ -185,6 +185,9 @@ impl Collector {
 
         let powers = ["heroPower", "buildingPower", "sciencePower", "armyPower", "tankPower"].map(|k| int(&player[k]));
         let alliance_id = get("al.rank").and_then(|a| text(&a["allianceId"]));
+        // The fourth squad needs the monthly pass. It stays in the list when that has run out, but can't be sent.
+        let me = get("al.rank").and_then(|a| list(&a["list"]).iter().find(|m| m["uid"].is_string() && m["uid"] == user["uid"]));
+        let no_pass = me.and_then(|m| int(&m["monthCardEndTime"])).is_some_and(|end| end * 1000 < captured_at);
 
         Some(FarmState {
             captured_at,
@@ -239,7 +242,7 @@ impl Collector {
             levels: growth::levels(main),
             build_speed: growth::build_speed(main),
             marches: main["army_formation"].as_array().zip(get("world.get.march.infos")).map(|(f, m)| Slots {
-                total: f.len(),
+                total: f.iter().filter(|f| !(no_pass && int(&f["index"]) == Some(4))).count(),
                 // The list also holds trucks and other players' marches (allies, attackers); ours name one of our
                 // formations.
                 busy_until: list(&m["marchInfos"])
@@ -382,6 +385,16 @@ mod tests {
         c.add(msg("world.get.march.infos", json!({"marchInfos": [{"ownerFormationUuid": 12, "status": 3, "endTime": now + 1000, "speed": 0.5, "diffPoint": "3;-4"}, {"ownerFormationUuid": 99}, {"type": 15}]})));
         let s = c.state(now).unwrap();
         assert_eq!(s.marches, Some(Slots { total: 2, busy_until: vec![now + 11_000] }));
+        // A fourth squad only counts with the monthly pass.
+        let squads = |c: &mut Collector, end: i64| {
+            c.add(msg("al.rank", json!({"allianceId": "x", "list": [{"uid": "7", "monthCardEndTime": -1}, {"uid": "77", "monthCardEndTime": end}]})));
+            let login = c.latest.get_mut("push.init.small").unwrap();
+            login["user"]["uid"] = "77".into();
+            login["army_formation"] = json!([{"uuid": 11, "index": 1}, {"uuid": 12, "index": 2}, {"uuid": 13, "index": 4}]);
+            c.state(now).unwrap().marches.unwrap().total
+        };
+        let mut with = Collector { latest: c.latest.clone(), ..Default::default() };
+        assert_eq!((squads(&mut with, now / 1000 - 9), squads(&mut with, now / 1000 + 9)), (2, 3));
         assert_eq!((s.name.as_str(), s.power, s.hq_level, s.fuel), ("Test", Some(15), Some(9), Some(7)));
         assert_eq!(s.alliance.as_deref(), Some("AVD"));
         assert_eq!(s.reset_at, Some(1_000_000_100_000));

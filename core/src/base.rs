@@ -96,6 +96,12 @@ pub fn uncovered((x, y): (i32, i32)) -> bool {
     (75..460).contains(&x) && (190..790).contains(&y)
 }
 
+/// The same for the menu that opens below a building: it reaches 60 to each side of it and about 140 down, and the bubble
+/// for helping allies can lie on it at the right.
+pub fn has_room(at: (i32, i32)) -> bool {
+    uncovered(at) && (140..375).contains(&at.0) && at.1 < 620
+}
+
 /// The producer nearest to the middle of the screen.
 pub fn producer(login: &Value) -> Option<Building> {
     let middle = |b: &Building| (b.ground.0 - 270).pow(2) + (b.ground.1 - 470).pow(2);

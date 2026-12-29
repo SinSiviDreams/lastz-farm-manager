@@ -12,6 +12,74 @@ pub const SIZE: (usize, usize) = (540, 960);
 pub type Area = (i32, i32, i32, i32);
 pub const ANYWHERE: Area = (0, 0, 540, 960);
 
+/// What is white of a round button at the left, every other pixel. The scenery behind it changes, the button does not.
+pub struct SideButton {
+    /// Where the shape begins: x on the screen, and y from the middle of the button.
+    left: i32,
+    top: i32,
+    shape: &'static [&'static str],
+}
+
+pub const TRUCKS: SideButton = SideButton {
+    left: 16,
+    top: -8,
+    shape: &[
+        ".......#########.",
+        "#####.#########..",
+        "#...#.#########..",
+        "..###.#########..",
+        "#####.#########..",
+        "#####.#########..",
+        ".##.#.###.##.#...",
+        "...#.###.#..#....",
+        ".###.....####....",
+    ],
+};
+
+pub const WANTED: SideButton = SideButton {
+    left: 14,
+    top: -14,
+    shape: &[
+        "......##....#....",
+        ".#.##............",
+        ".#..#....#..##...",
+        "..#.##.####.##...",
+        "..####....####...",
+        "..##.#########...",
+        "..#####...##.#...",
+        "..#####...##.#...",
+        "..##.##...##.##..",
+        "...#.##...#####..",
+        "...#.###..#####..",
+        "...#####...##.#..",
+        "...####.......##.",
+        "...##...#...###..",
+        "....#..###.......",
+    ],
+};
+
+pub const RADAR: SideButton = SideButton {
+    left: 14,
+    top: -14,
+    shape: &[
+        "........##.......",
+        ".........##......",
+        ".......####......",
+        "....##.####......",
+        ".....######......",
+        ".....###.##......",
+        "......###..#.....",
+        "....########.....",
+        ".....###..#......",
+        "...#####...##....",
+        "...........##....",
+        "..........###....",
+        ".....##..####....",
+        "....#########....",
+        ".................",
+    ],
+};
+
 pub struct Shot {
     pub png: Vec<u8>,
     rgb: Vec<u8>,
@@ -52,7 +120,22 @@ fn same(text: &str, want: &str) -> bool {
 
 /// "578.5K" and the like. Recognition may take a zero for the letter O.
 pub(crate) fn amount(s: &str) -> Option<i64> {
-    let s = s.trim().replace(['O', 'o'], "0").replace(',', "");
+    let mut s = s.trim().replace(['O', 'o'], "0");
+    if s.ends_with(['K', 'k', 'M', 'B']) {
+        // The narrow 1 seems to stand apart, and a point can look like a comma: "1 4, 94M" is 14.94M.
+        for (gap, none) in [("1 ", "1"), (", ", ","), (". ", ".")] {
+            s = s.replace(gap, none);
+        }
+        if let Some((whole, rest)) = s.split_once(',').filter(|(_, rest)| rest.len() <= 3 && !rest.contains(['.', ','])) {
+            s = format!("{whole}.{rest}");
+        }
+        // Or it is not seen at all: "4 83 M". Two digits follow a point.
+        let digits = s[..s.len() - 1].trim_end();
+        if let Some((whole, rest)) = digits.split_once(' ').filter(|(_, rest)| rest.len() == 2 && !digits.contains('.')) {
+            s = format!("{whole}.{rest}{}", &s[s.len() - 1..]);
+        }
+    }
+    let s = s.replace(',', "");
     let (number, times) = match s.chars().last()? {
         'K' | 'k' => (&s[..s.len() - 1], 1e3),
         'M' => (&s[..s.len() - 1], 1e6),
@@ -161,7 +244,9 @@ impl Shot {
     /// "38/42" and the like.
     pub fn fraction(&self, area: Area) -> Option<(i64, i64)> {
         self.lines_in(area).find_map(|l| {
-            let (a, b) = l.text.split_once('/')?;
+            // A gap may be seen after a comma: "2, 046/2,448" is not 46.
+            let text = l.text.replace(", ", ",");
+            let (a, b) = text.split_once('/')?;
             Some((amount(a.split_whitespace().last()?)?, amount(b.split_whitespace().next()?)?))
         })
     }
@@ -217,31 +302,18 @@ impl Shot {
         found
     }
 
-    /// The button with a truck in the column at the left. Its place depends on which others are there: that of the arena
-    /// and that of the bounties come and go.
-    pub fn truck_button(&self) -> Option<(i32, i32)> {
-        // What is white of it, every other pixel. The scenery behind changes, the button does not.
-        const ICON: [&str; 9] = [
-            ".......#########.",
-            "#####.#########..",
-            "#...#.#########..",
-            "..###.#########..",
-            "#####.#########..",
-            "#####.#########..",
-            ".##.#.###.##.#...",
-            "...#.###.#..#....",
-            ".###.....####....",
-        ];
+    /// Where a button of the column at the left is. The others come and go, so each can be in several places.
+    pub fn side_button(&self, icon: &SideButton) -> Option<(i32, i32)> {
         let white = |x, y| {
             let (r, g, b) = self.colour(x, y);
             r.min(g).min(b) > 170
         };
         let wrong = |y: i32| -> usize {
             let row = |(j, line): (usize, &&str)| {
-                let at = move |i: usize| (30 - 14 + 2 * i as i32, y - 8 + 2 * j as i32);
-                line.bytes().enumerate().filter(|&(i, c)| white(at(i).0, at(i).1) != (c == b'#')).count()
+                let y = y + icon.top + 2 * j as i32;
+                line.bytes().enumerate().filter(|&(i, c)| white(icon.left + 2 * i as i32, y) != (c == b'#')).count()
             };
-            ICON.iter().enumerate().map(row).sum()
+            icon.shape.iter().enumerate().map(row).sum()
         };
         let (off, y) = (420..780).map(|y| (wrong(y), y)).min()?;
         (off <= 20).then_some((30, y))
@@ -282,6 +354,71 @@ impl Shot {
             let (label, n) = l.text.split_once(':')?;
             (plain(label) == plain(word)).then(|| amount(n))?
         })
+    }
+
+    /// What the game asks, in a window with Confirm and Cancel.
+    pub fn question(&self) -> Option<String> {
+        const BUTTONS: Area = (90, 500, 370, 90);
+        self.find("Confirm", BUTTONS).and(self.find("Cancel", BUTTONS))?;
+        let mut lines: Vec<&Line> = Vec::new();
+        // What was read twice is only wanted once. The later reading is of the plain letters, which suits these windows.
+        for l in self.lines_in((90, 350, 370, 95)) {
+            lines.retain(|w| (w.y - l.y).abs() >= 8);
+            lines.push(l);
+        }
+        lines.sort_by_key(|l| l.y);
+        Some(lines.iter().map(|l| l.text.trim()).collect::<Vec<_>>().join(" "))
+    }
+
+    /// News that covers everything until it is tapped, and where to tap: the winner of a duel, shown to all players at
+    /// login, or a kind of troop that can be trained from now on.
+    pub fn announcement(&self) -> Option<(i32, i32)> {
+        if self.says_in("Champion Duel", (130, 110, 280, 80)) && self.says_in("Tap to close", (150, 880, 240, 70)) {
+            return Some((270, 916));
+        }
+        // "Tyrant Incoming!" and the like: this only closes them.
+        if let Some(l) = self.find("Got it", (170, 600, 200, 250)) {
+            return Some(l.centre());
+        }
+        // In much larger letters than on any button.
+        let unlocked = self.find("Unlock", (190, 230, 160, 75)).is_some_and(|l| l.h >= 30);
+        unlocked.then_some((270, 150))
+    }
+
+    /// Whether the squad in this place of the list at the right is at home: it has "zzz" beside its picture. The list
+    /// always has squad 1 at the top.
+    pub fn squad_home(&self, squad: i32) -> bool {
+        let top = 467 + 54 * (squad - 1);
+        let white = |&(x, y): &(i32, i32)| {
+            let (r, g, b) = self.colour(x, y);
+            r.min(g).min(b) > 225
+        };
+        (top..top + 22).flat_map(|y| (511..539).map(move |x| (x, y))).filter(white).count() >= 20
+    }
+
+    /// Whether the march screen shows next to no troops, because the others are out or wounded.
+    pub fn squad_empty(&self) -> bool {
+        self.fraction((130, 390, 310, 260)).is_some_and(|(troops, room)| troops * 20 < room)
+    }
+
+    /// Whether the march screen is about this squad: its edge then points at the squad's picture.
+    pub fn squad_chosen(&self, squad: i32) -> bool {
+        let (r, g, b) = self.colour(453, 495 + 54 * (squad - 1));
+        r.min(g).min(b) > 190
+    }
+
+    /// Before a fight: whether the front places for heroes are empty, which is when they show a plus.
+    pub fn no_heroes(&self) -> bool {
+        [(206, 508), (331, 508)].iter().all(|&(x, y)| {
+            let (r, g, b) = self.colour(x, y);
+            [(r, 168), (g, 173), (b, 170)].iter().all(|&(have, plus)| (have as i32 - plus).abs() < 12)
+        })
+    }
+
+    /// A short message that came up in the middle since `before`, such as why a button did nothing.
+    pub fn message_since(&self, before: &Shot) -> Option<String> {
+        let new = |l: &&Line| l.w >= 100 && (l.centre().0 - 270).abs() < 30 && !before.says(&l.text);
+        self.lines_in((60, 300, 420, 500)).find(new).map(|l| l.text.trim().to_string())
     }
 
     pub fn title(&self) -> String {
@@ -462,7 +599,13 @@ impl Shot {
     pub fn diamonds(&self) -> Option<i64> {
         const COUNTER: Area = (440, 5, 95, 32);
         self.lines.iter().filter(|l| inside(l, COUNTER)).find_map(|l| {
-            let t = l.text.trim_end_matches(['+', ' ']);
+            // It is centred in its box, so a number that lost its first digits ("168" of "4,168") is in the wrong place.
+            let digits = |w: &&(String, i32, i32)| w.0.contains(|c: char| c.is_ascii_digit());
+            let (first, last) = (l.words.iter().find(digits)?, l.words.iter().rev().find(digits)?);
+            if ((first.1 + last.1 + last.2) / 2 - 478).abs() > 3 {
+                return None;
+            }
+            let t = l.text.trim_end_matches(['+', ' ']).replace(' ', "");
             // Only a clean number like 16,144 counts; "New" and misreadings don't.
             (t.len() > 2 && t.chars().all(|c| c.is_ascii_digit() || c == ',')).then(|| t.replace(',', "").parse().ok())?
         })
@@ -500,11 +643,25 @@ mod tests {
 
     /// Real screenshots stay out of git (they show other players), so this only runs where they exist.
     #[test]
+    fn reads_torn_amounts() {
+        for (text, n) in [("1 4, 94M", 14_940_000), ("14,94M", 14_940_000), ("1.3M", 1_300_000), ("53.31 M", 53_310_000), ("4 83 M", 4_830_000), ("120 M", 120_000_000), ("1,234K", 1_234_000), ("16,144", 16_144), ("4O0", 400)] {
+            assert_eq!(amount(text), Some(n), "{text}");
+        }
+        assert_eq!((amount("3 4"), amount("2 4.5M")), (None, None));
+    }
+
+    #[test]
     fn recognises_real_screens() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../research/screens");
         let shot = |n: &str| Some(Shot::new(std::fs::read(dir.join(format!("{n}.png"))).ok()?).unwrap());
         let Some(city) = shot("r_03") else { return };
         assert_eq!((city.place(), city.diamonds(), city.close_button()), (Place::City, Some(16144), None));
+        let mut cut = Shot { lines: city.lines.clone(), ..Shot::new(city.png.clone()).unwrap() };
+        for l in cut.lines.iter_mut().filter(|l| inside(l, (440, 5, 95, 32))) {
+            // "144"
+            (l.text, l.words) = ("144".into(), vec![("144".into(), 477, 23)]);
+        }
+        assert_eq!(cut.diamonds(), None);
         assert_eq!(shot("26_world").unwrap().place(), Place::World);
         for (file, title) in [("36_al_help", "Help"), ("23_alliance", "Alliance"), ("34_al_gifts", "Alliance Gifts"), ("r_11", "Hospital")] {
             assert_eq!(shot(file).unwrap().place(), Place::Other(title.into()));
@@ -555,8 +712,38 @@ mod tests {
             let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() < 8 && (a.1 - b.1).abs() < 8;
             let chests = radar.radar_chests((85, 200, 370, 420));
             assert!(chests.len() == 3 && [(369, 360), (322, 497), (396, 519)].iter().all(|c| chests.iter().any(|f| near(*c, *f))), "{chests:?}");
-            let trucks = |n: &str| shot(n).unwrap().truck_button().map(|b| b.1);
+            let trucks = |n: &str| shot(n).unwrap().side_button(&TRUCKS).map(|b| b.1);
             assert_eq!([trucks("fail_vm3-arena"), trucks("fail_vm5-collect"), trucks("r_03"), trucks("fail_vm5-gather"), trucks("36_al_help")], [Some(657), Some(597), Some(597), Some(657), None]);
+            let column = |n: &str| [&TRUCKS, &WANTED, &RADAR].map(|b| shot(n).unwrap().side_button(b).map(|at| at.1));
+            assert_eq!(column("fail_vm10-no-radar"), [Some(657), Some(717), None]);
+            assert_eq!(column("r_03"), [Some(597), Some(657), Some(717)]);
+            assert_eq!(column("fail_vm3-arena"), [Some(657), None, Some(717)]);
+            for n in ["fail_vm10-gifts", "fail_vm10-collect"] {
+                assert!(matches!(shot(n).unwrap().diamonds(), Some(4168) | None), "{n}");
+            }
+            let told = shot("fail_vm7-march-limit").unwrap().message_since(&shot("fail_vm7-lead").unwrap());
+            assert_eq!(told.as_deref(), Some("The number of march queues has reached its"));
+            for (n, empty) in [("v_plunder3", true), ("fail_vm4-plunder", true), ("v_plunder4", false), ("v_ev_sword3", false)] {
+                assert_eq!(shot(n).unwrap().no_heroes(), empty, "{n}");
+            }
+            assert_eq!(shot("fail_vm4-lined-up").unwrap().number((120, 24, 115, 28)), Some(14_940_000));
+            assert_eq!(shot("fail_vm4-point-lost").unwrap().number((325, 24, 95, 28)), Some(4_830_000));
+            let squads = |n: &str| {
+                let s = shot(n).unwrap();
+                ([1, 2, 3].map(|i| s.squad_home(i)), [1, 2, 3].map(|i| s.squad_chosen(i)))
+            };
+            assert_eq!(squads("squads_all_home"), ([true; 3], [true, false, false]));
+            assert_eq!(squads("squads_2_chosen"), ([true; 3], [false, true, false]));
+            assert_eq!(squads("squads_2_out"), ([true, false, true], [true, false, false]));
+            assert_eq!(squads("fail_vm7-march-limit").0, [false; 3]);
+            assert_eq!(["mine_march", "rally_no_troops", "squads_all_home", "squads_2_out"].map(|n| shot(n).unwrap().squad_empty()), [true, true, false, false]);
+            let asks = shot("fail_vm8-gather2").unwrap();
+            assert!(asks.says("March Speedup will become invalid") && asks.find("Confirm", (90, 520, 175, 65)).is_some());
+            assert!(shot("fail_vm1-collect2").unwrap().announcement().is_some() && shot("r_03").unwrap().announcement().is_none());
+            assert_eq!(shot("fail_vm1-tyrant-news").unwrap().announcement(), Some((269, 699)));
+            assert_eq!(shot("ask_long_march").unwrap().question().as_deref(), Some("It will take over 20 mins for troop marching. Continue?"));
+            assert_eq!(shot("fail_vm3-help").unwrap().question(), None);
+            assert_eq!(shot("fail_vm1-unlock").unwrap().announcement(), Some((270, 150)));
         }
         for none in ["36_al_help", "26_world", "r_08", "r_11", "24_vip", "q_02"] {
             assert_eq!(shot(none).unwrap().close_button(), None, "{none}");

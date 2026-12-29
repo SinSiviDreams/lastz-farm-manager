@@ -146,7 +146,7 @@ The game has no way to send resources to another account, so your main account a
 | Donate to alliance tech | ✅ | The tech the leaders recommend, paid in resources |
 | Claim VIP and shop freebies | ✅ | Also the chests reached in the events |
 | Claim finished tasks and mail rewards | ✅ | Claiming mail marks it as read |
-| Gather resources | ✅ | What is scarcest, on this farm or on all farms together |
+| Gather resources | ✅ | What is scarcest, on this farm or on all farms together. The alliance's mine first, if there is one |
 | Radar | ✅ | Easy missions for one march. Holds chests for Monday and Friday unless told otherwise |
 | Bounty missions | ✅ | |
 | Hunt zombies, attack the Furylord | ✅ | Costs fuel. The Furylord also wounds some troops |

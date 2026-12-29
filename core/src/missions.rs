@@ -2,11 +2,10 @@
 
 use crate::actions::Game;
 use crate::now_ms;
-use crate::screen::{Area, Shot};
+use crate::screen::{Area, Shot, WANTED};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-const WANTED: (i32, i32) = (30, 657);
 /// The board is sorted, so the best mission comes first.
 const FIRST_GO: Area = (68, 535, 120, 40);
 const ALLY_LIMIT: i64 = 5;
@@ -23,6 +22,12 @@ fn rank(mission: i64) -> i64 {
 
 fn number(v: &Value) -> i64 {
     v.as_i64().unwrap_or(0)
+}
+
+/// Opens the bounty board, from the base or the world map.
+fn open_board(g: &mut Game, from: &Shot) -> Result<Shot> {
+    let at = from.side_button(&WANTED).unwrap_or((30, 657));
+    g.open_when(from, at, "the bounty board", board)
 }
 
 fn board(s: &Shot) -> bool {
@@ -45,8 +50,11 @@ pub(crate) fn bounties(g: &mut Game) -> Result<()> {
     if finished == 0 && waiting.is_empty() && !assist {
         return Ok(());
     }
-    let city = g.to_city()?;
-    let mut shot = g.open_when(&city, WANTED, "the bounty board", board)?;
+    let Some((city, _)) = g.side(&WANTED)? else {
+        g.remark("This base shows no button for bounties");
+        return Ok(());
+    };
+    let mut shot = open_board(g, &city)?;
 
     let mut claimed = 0;
     for _ in 0..finished {
@@ -101,13 +109,13 @@ pub(crate) fn bounties(g: &mut Game) -> Result<()> {
         g.achieved(format!("Started bounties: {}", text.join(", ")));
         // The game shows the place on the map; the same button is there too.
         let map = g.to_world()?;
-        shot = g.open_when(&map, WANTED, "the bounty board", board)?;
+        shot = open_board(g, &map)?;
     }
 
     if assist {
         if !board(&g.look()?) {
             let city = g.to_city()?;
-            shot = g.open_when(&city, WANTED, "the bounty board", board)?;
+            shot = open_board(g, &city)?;
         }
         let tab = shot.find("Ally Missions", (275, 290, 250, 30)).context("The Ally Missions tab is not there.")?.centre();
         g.tap(tab)?;

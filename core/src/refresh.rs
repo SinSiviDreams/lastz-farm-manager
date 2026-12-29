@@ -1,5 +1,6 @@
 //! One reading of one farm: start the VM, restart the game, listen until login is complete, shut down again.
 
+use crate::actions::GameClosed;
 use crate::adb::Device;
 use crate::emulator::LdPlayer;
 use crate::screen::not_responding;
@@ -127,17 +128,31 @@ fn read(
         new_key = Some(key.clone());
     }
     let mut before_work = None;
+    let mut reopened = false;
+    let mut restarted = false;
     progress("Logging in");
     let mut limit = Duration::from_secs(cfg.login_timeout_secs);
     let mut updated = false;
     loop {
         let why = match login(dev, &key, limit, progress, cancelled).map_err(with_screenshot)? {
             Login::Done(state, mut session) => {
-                if before_work.is_none() && work(&mut session, &state)? {
-                    // Only a fresh login shows for certain what the actions changed.
-                    before_work = Some(state);
-                    progress("Checking the result");
-                    continue;
+                if before_work.is_none() {
+                    match work(&mut session, &state) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            // Only a fresh login shows for certain what the actions changed.
+                            before_work = Some(state);
+                            progress("Checking the result");
+                            continue;
+                        }
+                        // What is done by now is in the log, so the rest follows.
+                        Err(e) if e.is::<GameClosed>() && !reopened => {
+                            reopened = true;
+                            progress("The game closed by itself; logging in again");
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 return Ok(Reading { state: *state, new_key });
             }
@@ -162,6 +177,12 @@ fn read(
                 return Err(with_screenshot(anyhow!("The game was updated but still asks for an update.")));
             }
             Login::WantsUpdate => anyhow!("The game asks for an update."),
+            // Loading sometimes gets stuck, above all when several emulators are busy. A new start helps then.
+            Login::TimedOut if !updated && !restarted => {
+                restarted = true;
+                progress("The game did not finish loading; starting it again");
+                continue;
+            }
             Login::TimedOut if updated => {
                 return Err(with_screenshot(anyhow!("The game was updated but did not log in within 20 minutes.")));
             }

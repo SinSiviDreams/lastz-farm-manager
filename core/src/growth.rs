@@ -1,6 +1,6 @@
 //! Building and research: what a headquarters level needs, and starting the next upgrade.
 
-use crate::actions::{held, Game};
+use crate::actions::{agrees, held, Game};
 use crate::base::{self, Building};
 use crate::now_ms;
 use crate::profile::Resource;
@@ -301,7 +301,11 @@ fn start_upgrades(g: &mut Game) -> Result<()> {
         let (mut shot, mut why) = (None, String::new());
         for again in [false, true] {
             if again { g.recentre()? } else { g.to_city()? };
-            let mut at = g.bring(ground)?;
+            let mut at = match again {
+                false => g.bring(ground)?,
+                // Its menu may have been covered. At the edge of the base there is no more room than before.
+                true => g.bring_where(ground, base::has_room).or_else(|_| g.recentre().and_then(|_| g.bring(ground)))?,
+            };
             if again {
                 // The bubble of the building in front can cover the middle, so this time the roof.
                 at = (at.0 + 22, at.1 - 22);
@@ -472,7 +476,7 @@ pub(crate) fn research(g: &mut Game) -> Result<()> {
         }
         // Anything that isn't a resource is badges, which are for research only.
         let off = |r: &Resource| (g.has(*r) - have).abs() as f64 / have.max(1) as f64;
-        price.extend(Resource::ALL.into_iter().filter(|r| off(r) < 0.03).min_by(|a, b| off(a).total_cmp(&off(b))).map(|r| (r, need)));
+        price.extend(Resource::ALL.into_iter().filter(|r| agrees(g.has(*r), have)).min_by(|a, b| off(a).total_cmp(&off(b))).map(|r| (r, need)));
     }
     if price.is_empty() {
         bail!("The price of researching {title} could not be read.");

@@ -2,7 +2,7 @@
 
 use crate::actions::{Game, ARROW};
 use crate::now_ms;
-use crate::screen::{Area, Place, Shot};
+use crate::screen::{Area, Place, Shot, TRUCKS};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -33,8 +33,8 @@ fn screen(s: &Shot) -> bool {
 
 /// Opens the screen with the trucks, from the base or the world map.
 fn open_trucks(g: &mut Game) -> Result<Shot> {
-    let from = g.wait_for("the button for the trucks", |s| s.truck_button().is_some())?;
-    let at = from.truck_button().context("lost")?;
+    let from = g.wait_for("the button for the trucks", |s| s.side_button(&TRUCKS).is_some())?;
+    let at = from.side_button(&TRUCKS).context("lost")?;
     g.open_when(&from, at, "the trucks", screen)
 }
 

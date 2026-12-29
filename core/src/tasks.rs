@@ -168,6 +168,7 @@ impl Task {
                 Choice { key: "fuel", label: "Fuel per day at most", values: &[], usual: "150" },
             ],
             Task::Gather => vec![
+                Choice { key: "alliance", label: "Alliance Building", values: &[("yes", "First, then the map"), ("no", "Never, only the map")], usual: "yes" },
                 Choice { key: "balance", label: "Scarcest", values: &[("farm", "On this farm"), ("all", "On all farms together")], usual: "farm" },
                 Choice { key: "wood", label: "Share of wood (0 = none)", values: &[], usual: "1" },
                 Choice { key: "food", label: "Share of food", values: &[], usual: "1" },
@@ -667,12 +668,18 @@ fn train(g: &mut Game) -> Result<()> {
         let price = g.price(&shot, PRICE, &[Resource::Food, Resource::Wood])?;
         if g.affordable(&price, &format!("Training {name}")) {
             let r = g.press(&shot, "Train", BUTTON, &["army.add"], &format!("Train {name}"))?.params;
+            let item: Vec<i64> =
+                r["queue"]["itemObj"]["itemId"].as_str().unwrap_or("").split(';').filter_map(|x| x.parse().ok()).collect();
+            let &[army, count, ..] = item.as_slice() else {
+                // It can refuse, close to the unit cap. Nothing is paid then.
+                let why = r["errorCode"].as_str().map_or_else(|| r.to_string().chars().take(120).collect(), str::to_string);
+                g.remark(format!("The game trained no {name}, perhaps because the unit cap is close (its answer: {why})"));
+                g.to_city()?;
+                continue;
+            };
             for (resource, n) in price {
                 g.spend(resource, n);
             }
-            let item: Vec<i64> =
-                r["queue"]["itemObj"]["itemId"].as_str().unwrap_or("").split(';').filter_map(|x| x.parse().ok()).collect();
-            let (army, count) = (item.first().copied().unwrap_or(0), item.get(1).copied().unwrap_or(0));
             g.achieved(format!("Training {count} {name}, tier {}", tier(army)));
             if let Some(best) = unlocked.iter().filter(|a| *a / 100 == army / 100).max().filter(|b| **b > army) {
                 g.remark(format!("Tier {} was offered although tier {} is unlocked", tier(army), tier(*best)));
@@ -745,7 +752,7 @@ fn heal(g: &mut Game) -> Result<()> {
         const BUTTON: Area = (345, 812, 130, 35);
         let ready = |s: &Shot| s.title() == "Hospital" && s.find("Heal", BUTTON).is_some();
         let shot = g.open_building(at, "Heal", "the hospital", ready)?;
-        let price = g.price(&shot, (10, 725, 520, 40), &[])?;
+        let price = g.price(&shot, (10, 725, 520, 40), &[Resource::Food, Resource::Wood])?;
         if !g.affordable(&price, "Healing") {
             return Ok(());
         }
@@ -804,7 +811,7 @@ fn shield(g: &mut Game) -> Result<()> {
     }
     const REPLIES: &[&str] = &["item.use", "push.item.del", "push.item.update"];
     // While another one is up: "Further activation will replace the current one. Continue?"
-    g.press_asked(&shot, "Use", button, "replace the current one", REPLIES, &format!("Raise the {name}"))?;
+    g.press_asked(&shot, "Use", button, &["replace the current one"], REPLIES, &format!("Raise the {name}"))?;
     g.wait_for("the shield to be active", |s| s.says("Buff Info") && s.find("Inactive", (395, 185, 80, 28)).is_none())?;
     g.shield_raised(now_ms() + next.hours * 3_600_000);
     g.achieved(format!("Raised the {name}"));
