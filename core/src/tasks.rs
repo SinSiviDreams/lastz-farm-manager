@@ -145,7 +145,7 @@ impl Task {
                 yes_no("fuel", "Fuel"),
             ],
             Task::Freebies => vec![yes_no("vip", "VIP"), yes_no("shop", "Shop"), yes_no("alliance", "Alliance shop"), yes_no("events", "Chests of Full Preparedness and the duel")],
-            Task::Quests => vec![yes_no("daily", "Daily tasks"), yes_no("side", "Side tasks")],
+            Task::Quests => vec![yes_no("daily", "Daily tasks"), yes_no("side", "Side tasks"), yes_no("season", "Season tasks")],
             Task::Mail => vec![
                 yes_no("system", "System"),
                 yes_no("alliance", "Alliance"),
@@ -529,7 +529,15 @@ fn event_chests(g: &mut Game) -> Result<()> {
         [(marches::EVENTS, "Calendar", "Calendar", &[PREPARED, MEDALS]), ((503, 208), "Today's Theme", "Total Score", &[DUEL])];
     for (button, sign, over, events) in screens {
         let city = g.to_city()?;
-        g.open_when(&city, button, sign, |s| s.says(sign) || s.says(over))?;
+        if button == marches::EVENTS {
+            // Another event can be in front of it.
+            if !marches::open_event(g, &city, "Full Preparedness")? {
+                continue;
+            }
+            g.wait_for(sign, |s| s.says(sign))?;
+        } else {
+            g.open_when(&city, button, sign, |s| s.says(sign) || s.says(over))?;
+        }
         g.s.pause(Duration::from_secs(1))?;
         if !g.look()?.says(sign) {
             continue;
@@ -553,15 +561,24 @@ fn event_chests(g: &mut Game) -> Result<()> {
     Ok(())
 }
 
+/// Whether the Tasks screen has a tab for the season, which leaves less room for the others. The name of the tab in front is
+/// dark and not read, but then the other one is.
+pub(crate) fn season_tab(s: &Shot) -> Option<bool> {
+    if s.find("Season", (280, 70, 115, 35)).is_some() {
+        return Some(true);
+    }
+    s.find("Daily Tasks", (130, 70, 280, 35)).map(|l| l.centre().0 < 240)
+}
+
 fn quests(g: &mut Game) -> Result<()> {
     g.to_city()?;
     g.tap((28, 838))?;
-    // The tabs' names are not always readable, but the screen's own is.
-    const DAILY: (i32, i32) = (270, 86);
-    const MAIN: (i32, i32) = (91, 86);
-    g.wait_for("the Tasks screen", |s| s.place() == Place::Other("Tasks".into()))?;
+    const MAIN: (i32, i32) = (75, 86);
+    let shot = g.wait_for("the Tasks screen", |s| s.place() == Place::Other("Tasks".into()))?;
+    let season = season_tab(&shot).or_else(|| g.wait_at_most(3, "", |s| season_tab(s).is_some()).ok().and_then(|s| season_tab(&s)));
+    let season = season.unwrap_or(false);
     if g.wants("daily") {
-        g.tap(DAILY)?;
+        g.tap(if season { (203, 86) } else { (270, 86) })?;
         g.s.pause(Duration::from_secs(1))?;
         let shot = g.look()?;
         if shot.find("Claim All", BOTTOM).is_some() {
@@ -572,22 +589,30 @@ fn quests(g: &mut Game) -> Result<()> {
         }
     }
     if g.wants("side") {
-        g.tap(MAIN)?;
-        const BUTTONS: Area = (365, 210, 100, 640);
-        let mut claimed = 0;
-        for _ in 0..15 {
-            g.s.pause(Duration::from_millis(800))?;
-            let shot = g.look()?;
-            if shot.find("Claim", BUTTONS).is_none() {
-                break;
-            }
-            g.press(&shot, "Claim", BUTTONS, &["task.reward.get"], "Claim a side task")?;
-            claimed += 1;
-            g.dismiss_reward()?;
+        claim_each(g, MAIN, (365, 210, 100, 640), "side")?;
+    }
+    if season && g.wants("season") {
+        claim_each(g, (338, 86), (365, 185, 100, 665), "season")?;
+    }
+    Ok(())
+}
+
+/// Claims the finished tasks on this tab, one at a time. They are at the top of the list.
+fn claim_each(g: &mut Game, tab: (i32, i32), buttons: Area, kind: &str) -> Result<()> {
+    g.tap(tab)?;
+    let mut claimed = 0;
+    for _ in 0..15 {
+        g.s.pause(Duration::from_millis(800))?;
+        let shot = g.look()?;
+        if shot.find("Claim", buttons).is_none() {
+            break;
         }
-        if claimed > 0 {
-            g.achieved(format!("Claimed {claimed} side task{}", if claimed == 1 { "" } else { "s" }));
-        }
+        g.press(&shot, "Claim", buttons, &["task.reward.get"], &format!("Claim a {kind} task"))?;
+        claimed += 1;
+        g.dismiss_reward()?;
+    }
+    if claimed > 0 {
+        g.achieved(format!("Claimed {claimed} {kind} task{}", if claimed == 1 { "" } else { "s" }));
     }
     Ok(())
 }
@@ -652,6 +677,10 @@ fn train(g: &mut Game) -> Result<()> {
         let at = g.bring(camp.bubble())?;
         let mut shot = g.open_building(at, "Train", &format!("the training screen for {name}"), |s| s.find("Train", BUTTON).is_some())?;
         const PRICE: Area = (60, 590, 420, 50);
+        if shot.prices(PRICE).is_empty() {
+            // It can come up a little later than the button.
+            shot = g.wait_for("the price of training", |s| !s.prices(PRICE).is_empty())?;
+        }
         let prices = shot.prices(PRICE);
         if !prices.is_empty() && prices.iter().all(|(n, _)| *n == 0) {
             g.remark("The unit cap is reached, so no more can be trained. Upgrading the Military Center raises it");

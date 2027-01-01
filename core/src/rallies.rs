@@ -1,6 +1,6 @@
 //! Rallies: joining those of the alliance, and starting them against the big zombies and the Tyrant.
 
-use crate::actions::{Game, SETTLE};
+use crate::actions::{Game, NO_HERO, SETTLE};
 use crate::marches::{clock, found, of, open_event, open_search, resistance, set_level, MARCH, MENU, MIN, RALLIED};
 use crate::now_ms;
 use crate::schedule::game_clock;
@@ -108,6 +108,10 @@ fn lead_one(g: &mut Game) -> Result<Option<i64>> {
             g.no_troops();
             return Ok(None);
         }
+        if started.as_ref().is_err_and(|e| e.to_string() == NO_HERO) {
+            g.remark(NO_HERO);
+            return Ok(None);
+        }
         if started? {
             if fixed == 0 {
                 g.count("best", level - g.today("best"));
@@ -125,7 +129,8 @@ fn lead_one(g: &mut Game) -> Result<Option<i64>> {
         let best = g.today("best");
         want = match short {
             Some(r) => after_resistance(level, r, best),
-            None => (level - (level / 10).max(1)).max(best).max(1),
+            // In steps, or a farm that is much too weak for the highest does not get there. What was skipped is tried later.
+            None => (level - (level / 5).max(1)).max(best).max(1),
         };
     }
     g.remark("No zombies found that a rally of this farm would beat");
@@ -222,7 +227,7 @@ fn lead_tyrant(g: &mut Game) -> Result<()> {
         }
         const BUTTON: Area = (100, 780, 340, 90);
         const WORDS: [&str; 4] = ["GO", "Team Up", "Challenge", "Attack"];
-        let word = |s: &Shot| WORDS.iter().find_map(|w| s.find(w, BUTTON)).map(|l| l.centre());
+        let word = |s: &Shot| WORDS.iter().find_map(|w| s.find(w, BUTTON)).map(|l| l.centre()).or_else(|| s.go_button());
         let shot = g.wait_for("the way to the Tyrant", |s| word(s).is_some())?;
         let at = word(&shot).context("lost")?;
         g.open_when(&shot, at, "the world map", |s| s.place() == Place::World)?;

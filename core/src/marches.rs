@@ -1,6 +1,6 @@
 //! Tasks that send troops across the world map: radar missions, zombies and gathering.
 
-use crate::actions::{held, is_final, Game, ARROW};
+use crate::actions::{held, is_final, Game, ARROW, NO_HERO};
 use crate::now_ms;
 use crate::profile::Resource;
 use crate::schedule::{game_minutes, weekday};
@@ -533,6 +533,7 @@ pub(crate) fn gather(g: &mut Game) -> Result<()> {
         .map(|(r, _, _)| (held(g.state, *r).unwrap_or(0) + if g.option("balance") == "all" { g.elsewhere(*r) } else { 0 }) as f64)
         .collect();
     let mut nothing = vec![false; shares.len()];
+    let mut missed = false;
     let (mut mine, mut at_mine) = (g.wants("alliance"), 0);
     // One has to be there when the Tyrant comes.
     let keep_free = if g.tyrant().is_some_and(|(from, _)| from - now_ms() < 4 * 60 * MIN) { keep_free.max(1) } else { keep_free };
@@ -577,8 +578,25 @@ pub(crate) fn gather(g: &mut Game) -> Result<()> {
             g.to_city()?;
             continue;
         }
-        let menu = g.target(&["Gather"])?;
-        let Some(load) = send_gathering(g, &menu, &format!("Gather {} at a level {lv} {place}", resource.title()))? else { break };
+        let what = format!("Gather {} at a level {lv} {place}", resource.title());
+        let load = match g.target(&["Gather"]).and_then(|menu| send_gathering(g, &menu, &what)) {
+            Ok(Some(load)) => load,
+            Ok(None) => break,
+            // The game may have sent the last squad to an ally's rally just then, or somebody else took the place.
+            Err(e) if e.to_string() == NO_HERO => {
+                g.remark(NO_HERO);
+                break;
+            }
+            Err(e) if ["Waited for the march screen", "The target on the map"].iter().any(|w| e.to_string().starts_with(w)) => {
+                if missed {
+                    g.remark("No more squads could be sent; the game may have sent them to rallies");
+                    break;
+                }
+                missed = true;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         g.achieved(format!("Gathering {} at level {lv}", resource.title()));
         have[i] += load;
         g.s.pause(Duration::from_secs(1))?;

@@ -215,6 +215,9 @@ fn is_green(shot: &Shot, label: &str, area: Area) -> bool {
     shot.find(label, area).is_some_and(|l| shot.is_green(l))
 }
 
+/// The buttons in the list of what the lab works on, which can have several rows.
+pub(crate) const QUEUE: Area = (300, 290, 185, 330);
+
 /// Ends upgrades that are short enough for Sophia's free speed-up: a bubble with her face floats over them.
 pub(crate) fn finish_free(g: &mut Game) -> Result<()> {
     let login = g.s.last("push.init.small").clone();
@@ -452,7 +455,6 @@ pub(crate) fn research(g: &mut Game) -> Result<()> {
     let tree = |s: &Shot| s.thumbs_up().is_some();
     let mut shot = g.open_when(&city, (30, 237), "the recommended research", |s| tree(s) || s.says("Research Queue"))?;
     // Finished research has to be collected in a list first.
-    const QUEUE: Area = (300, 290, 185, 130);
     while !tree(&shot) {
         shot = g.wait_for("the lab's list", |s| tree(s) || ["Complete", "Research"].iter().any(|b| s.find(b, QUEUE).is_some()))?;
         if shot.find("Complete", QUEUE).is_some() {

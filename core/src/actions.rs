@@ -9,6 +9,7 @@
 
 use crate::base;
 use crate::now_ms;
+use crate::refresh::InUse;
 use crate::profile::{Mode, Profile, Resource, TaskOptions};
 use crate::screen::{not_responding, Area, Place, Shot, SideButton, ANYWHERE, TRUCKS};
 use crate::session::Session;
@@ -43,6 +44,9 @@ impl std::fmt::Display for Rehearsed {
 impl std::error::Error for Rehearsed {}
 
 /// Whether a task has to end with this, rather than go on with the next thing it can do.
+/// The game does not send a squad off that has a place for a hero left.
+pub(crate) const NO_HERO: &str = "The squad has an empty place for a hero, so the game did not send it.";
+
 pub(crate) fn is_final(e: &anyhow::Error) -> bool {
     e.is::<Rehearsed>() || e.is::<Alarm>()
 }
@@ -175,7 +179,7 @@ impl Game<'_, '_> {
     }
 
     pub fn look(&mut self) -> Result<Shot> {
-        for _ in 0..10 {
+        for _ in 0..25 {
             self.s.listen(Duration::ZERO)?;
             self.s.dev.close_ads();
             let shot = Shot::new(self.s.dev.screenshot_png()?)?;
@@ -216,6 +220,17 @@ impl Game<'_, '_> {
         }
     }
 
+    /// After the login, news can come up one after another, some seconds apart. This waits until the base stays in view.
+    /// If it doesn't, the first task will say why.
+    fn settle(&mut self) {
+        for _ in 0..5 {
+            let _ = self.to_city().and_then(|_| self.s.pause(Duration::from_secs(3)));
+            if self.look().is_ok_and(|s| s.place() == Place::City) {
+                return;
+            }
+        }
+    }
+
     /// From wherever the game is, back to the base with nothing covering it.
     pub fn to_city(&mut self) -> Result<Shot> {
         for _ in 0..12 {
@@ -243,8 +258,12 @@ impl Game<'_, '_> {
                     }
                     // Some screens only close by their own arrow.
                     let now = self.look()?;
-                    if now.place() == shot.place() && now.has_arrow() {
-                        self.tap(ARROW)?;
+                    if now.place() == shot.place() {
+                        if now.has_arrow() {
+                            self.tap(ARROW)?;
+                        } else if let Some(cross) = now.cross() {
+                            self.tap(cross)?;
+                        }
                     }
                 }
             }
@@ -529,6 +548,12 @@ impl Game<'_, '_> {
             let before = shot;
             let shot = self.look()?;
             told = told.or_else(|| shot.message_since(before));
+            if shot.says("available Hero Position") {
+                if let Some(cross) = shot.cross() {
+                    self.tap(cross)?;
+                }
+                bail!(NO_HERO);
+            }
             if questions.iter().any(|q| shot.says(q)) {
                 // There can be one after the other.
                 let confirm = shot.find("Confirm", (90, 520, 175, 65)).context("The question has no Confirm.")?.centre();
@@ -722,6 +747,7 @@ pub fn run(
     say("Waiting for the base");
     s.pause(Duration::from_secs(6))?;
     let mut diamonds = state.diamonds;
+    let mut settled = false;
     let (mut changed, mut failures, mut view) = (false, 0, (0.0, 0.0));
     let (mut sent, mut stock) = (Vec::new(), BTreeMap::new());
     let mut tally = Tally::load(store, vm, day)?;
@@ -753,12 +779,20 @@ pub fn run(
             tally: &mut tally,
             elsewhere: &elsewhere,
         };
+        if !std::mem::replace(&mut settled, true) {
+            g.settle();
+        }
         let mut result = task.run(&mut g).and_then(|()| check_diamonds(&mut g, &mut diamonds));
         g.s.check_cancelled()?;
         // Whatever it was waiting for then, this is the reason.
         let closed = result.as_ref().is_err_and(|e| !e.is::<Alarm>() && !e.is::<Rehearsed>()) && g.s.dev.game_closed();
         if closed {
             result = Err(GameClosed.into());
+        }
+        let fault = result.as_ref().is_err_and(|e| !is_final(e));
+        let kicked = fault && !closed && g.s.dev.screenshot_png().and_then(Shot::new).is_ok_and(|s| s.logged_in_elsewhere());
+        if kicked {
+            result = Err(InUse::Elsewhere.into());
         }
         let done = std::mem::take(&mut g.done);
         let remarks = std::mem::take(&mut g.remarks);
@@ -792,6 +826,9 @@ pub fn run(
         if closed {
             // No fault of the task either.
             return Err(GameClosed.into());
+        }
+        if kicked {
+            return Err(InUse::Elsewhere.into());
         }
         failures = if outcome == Outcome::Failed { failures + 1 } else { 0 };
         if failures == 2 {

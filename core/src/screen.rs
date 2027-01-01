@@ -112,7 +112,10 @@ fn plain(s: &str) -> String {
 }
 
 /// Whether recognised text says `want`. One wrong letter is allowed in longer words ("Tiain" for "Train").
+/// What looks like a word of its own behind it without a plain letter or digit is scenery: "Gather ü".
 fn same(text: &str, want: &str) -> bool {
+    let scenery = |t: &str| !t.chars().any(|c| c.is_ascii_alphanumeric());
+    let text = text.trim_end().rsplit_once(' ').filter(|(_, last)| scenery(last)).map_or(text, |(rest, _)| rest);
     let (a, b) = (plain(text), plain(want));
     let wrong = || a.chars().zip(b.chars()).filter(|(x, y)| x != y).count();
     a == b || (b.chars().count() >= 5 && a.chars().count() == b.chars().count() && wrong() == 1)
@@ -356,6 +359,11 @@ impl Shot {
         })
     }
 
+    /// Whether the game says that its login was ended by one on another device.
+    pub fn logged_in_elsewhere(&self) -> bool {
+        self.lines_in((90, 400, 360, 90)).any(|l| plain(&l.text).contains(&plain("logged in on another")))
+    }
+
     /// What the game asks, in a window with Confirm and Cancel.
     pub fn question(&self) -> Option<String> {
         const BUTTONS: Area = (90, 500, 370, 90);
@@ -376,6 +384,13 @@ impl Shot {
         if self.says_in("Champion Duel", (130, 110, 280, 80)) && self.says_in("Tap to close", (150, 880, 240, 70)) {
             return Some((270, 916));
         }
+        // How the alliance duel went, "Yesterday's Duel Defeat". It can take some seconds to come up after the login.
+        if self.says_in("Yesterday's Duel", (80, 140, 380, 75)) {
+            return self.close_button();
+        }
+        if self.story_scene() {
+            return Some((270, 880));
+        }
         // "Tyrant Incoming!" and the like: this only closes them.
         if let Some(l) = self.find("Got it", (170, 600, 200, 250)) {
             return Some(l.centre());
@@ -383,6 +398,31 @@ impl Shot {
         // In much larger letters than on any button.
         let unlocked = self.find("Unlock", (190, 230, 160, 75)).is_some_and(|l| l.h >= 30);
         unlocked.then_some((270, 150))
+    }
+
+    /// Somebody tells something about the season, over the whole screen. Only taps lead through that.
+    fn story_scene(&self) -> bool {
+        let all = |points: &[(i32, i32)], ok: fn(i32, i32, i32) -> bool| {
+            points.iter().all(|&(x, y)| {
+                let (r, g, b) = self.colour(x, y);
+                ok(r as i32, g as i32, b as i32)
+            })
+        };
+        // The plate for the name, then the board for the words.
+        all(&[(20, 828), (100, 815), (170, 828)], |r, g, b| r < 60 && g < 80 && b < 100 && b > r + 15)
+            && all(&[(250, 840), (400, 840), (500, 840)], |r, g, b| (40..80).contains(&r) && g < 60 && r > b + 15)
+            && all(&[(100, 920), (300, 920), (450, 920)], |r, g, b| r.max(g).max(b) < 60)
+    }
+
+    /// The white cross at the top right of a window, for those that close in no other way.
+    pub fn cross(&self) -> Option<(i32, i32)> {
+        let white = |x, y| {
+            let (r, g, b) = self.colour(x, y);
+            r.min(g).min(b) > 190
+        };
+        let arms = |x: i32, y: i32| [(0, 0), (5, 5), (-5, 5), (5, -5), (-5, -5), (8, 8), (-8, -8)].iter().all(|(dx, dy)| white(x + dx, y + dy));
+        let gaps = |x: i32, y: i32| [(0, 9), (0, -9), (10, 0), (-10, 0)].iter().all(|(dx, dy)| !white(x + dx, y + dy));
+        (60..420).flat_map(|y| (410..500).map(move |x| (x, y))).find(|&(x, y)| arms(x, y) && gaps(x, y))
     }
 
     /// Whether the squad in this place of the list at the right is at home: it has "zzz" beside its picture. The list
@@ -554,6 +594,19 @@ impl Shot {
         !self.is_gold(button) && g > r && g as i32 > b as i32 + 40
     }
 
+    /// The Go button at the bottom of an event. Its word is too short to be read reliably.
+    pub fn go_button(&self) -> Option<(i32, i32)> {
+        let green = |x: i32| {
+            let (r, g, b) = self.colour(x, 833);
+            g > r && g > 150 && g as i32 > b as i32 + 60
+        };
+        let dark = |x: i32| {
+            let (r, g, b) = self.colour(x, 833);
+            r.max(g).max(b) < 90
+        };
+        ([190, 210, 330, 350].into_iter().all(green) && [165, 375].into_iter().all(dark)).then_some((270, 833))
+    }
+
     /// The green plus of something that can still be filled.
     pub fn is_plus(&self, at: (i32, i32)) -> bool {
         let (r, g, b) = self.colour(at.0, at.1);
@@ -638,6 +691,7 @@ mod tests {
         let l = |text: &str, y| Line { text: text.into(), x: 150, y, w: 60, h: 14, words: vec![] };
         assert_eq!(not_responding(&[l("Last Z isn't responding", 480), l("Close app", 520), l("Wait", 566)]), Some((180, 573)));
         assert_eq!(not_responding(&[l("Wait", 566)]), None);
+        assert!(same("Gather ü", "Gather") && !same("Gather all", "Gather"));
         assert!(same("Tiain", "Train") && same("ClåimAlI", "Claim All") && !same("Heat", "Heal") && !same("Trade", "Train"));
     }
 
@@ -727,6 +781,23 @@ mod tests {
                 assert_eq!(shot(n).unwrap().no_heroes(), empty, "{n}");
             }
             assert_eq!(shot("fail_vm4-lined-up").unwrap().number((120, 24, 115, 28)), Some(14_940_000));
+            assert_eq!(shot("fail_vm6-duel-result").unwrap().announcement(), Some((268, 811)));
+            assert!(shot("fail_vm6-gather-dots").unwrap().find("Gather", (110, 430, 320, 200)).is_some());
+            assert_eq!(shot("popup_story").unwrap().announcement(), Some((270, 880)));
+            let near = |n: &str, (x, y): (i32, i32)| shot(n).unwrap().cross().is_some_and(|(a, b)| (a - x).abs() < 6 && (b - y).abs() < 6);
+            assert!(near("popup_killing_spree", (462, 99)) && near("popup_deploy_heroes", (448, 328)));
+            assert!(shot("popup_capital_clash").unwrap().close_button().is_some());
+            for other in ["01_city", "26_world", "43_tyrant", "popup_killing_spree", "tyrant_go", "fail_vm6-duel-result"] {
+                assert!(!shot(other).unwrap().story_scene(), "{other}");
+            }
+            let tabs = ["main", "daily", "season"].map(|n| crate::tasks::season_tab(&shot(&format!("tasks_4_tabs_{n}")).unwrap()));
+            assert_eq!(tabs, [Some(true); 3]);
+            assert_eq!(shot("t_quest").and_then(|s| crate::tasks::season_tab(&s)), Some(false));
+            assert!(shot("prep_second_tab").unwrap().says("Calendar"));
+            assert_eq!(shot("tyrant_go").unwrap().go_button(), Some((270, 833)));
+            assert_eq!(["01_city", "43_tyrant", "26_world"].map(|n| shot(n).unwrap().go_button()), [None; 3]);
+            assert!(shot("lab_second_complete").unwrap().find("Complete", crate::growth::QUEUE).is_some());
+            assert!(shot("logged_in_elsewhere").unwrap().logged_in_elsewhere() && !shot("tyrant_go").unwrap().logged_in_elsewhere());
             assert_eq!(shot("fail_vm4-point-lost").unwrap().number((325, 24, 95, 28)), Some(4_830_000));
             let squads = |n: &str| {
                 let s = shot(n).unwrap();

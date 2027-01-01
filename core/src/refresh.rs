@@ -21,13 +21,21 @@ pub struct Options {
     pub only_if_closed: bool,
 }
 
-/// The game was already open. Not an error to alarm about: somebody may be playing.
+/// Somebody may be playing. Not an error to alarm about.
 #[derive(Debug)]
-pub struct InUse;
+pub enum InUse {
+    /// The game was already open.
+    Open,
+    /// The account logged in on another device, which ended the app's login.
+    Elsewhere,
+}
 
 impl std::fmt::Display for InUse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Last Z is already open there, so someone may be playing. Nothing was touched.")
+        f.write_str(match self {
+            InUse::Open => "Last Z is already open there, so someone may be playing. Nothing was touched.",
+            InUse::Elsewhere => "This account logged in on another device, so someone may be playing. The app stopped there.",
+        })
     }
 }
 impl std::error::Error for InUse {}
@@ -68,7 +76,7 @@ pub fn refresh(
     let ld = LdPlayer::new(&cfg.ldconsole);
     let before = ld.get(index)?;
     if before.running && opt.only_if_closed {
-        return Err(InUse.into());
+        return Err(InUse::Open.into());
     }
     if !before.rooted {
         if !cfg.auto_root {
@@ -94,7 +102,7 @@ pub fn refresh(
     }
     let was_open = dev.game_running();
     if before.running && was_open && !opt.takeover {
-        return Err(InUse.into());
+        return Err(InUse::Open.into());
     }
 
     let result = read(&dev, index, cfg, progress, cancelled, work);
