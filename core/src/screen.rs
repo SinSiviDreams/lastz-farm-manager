@@ -385,8 +385,19 @@ impl Shot {
             return Some((270, 916));
         }
         // How the alliance duel went, "Yesterday's Duel Defeat". It can take some seconds to come up after the login.
-        if self.says_in("Yesterday's Duel", (80, 140, 380, 75)) {
+        // The same for "Alliance Duel in Progress", whose title is too ornate to read.
+        if self.says_in("Yesterday's Duel", (80, 140, 380, 75)) || self.says_in("dominate the duel", (80, 750, 380, 50)) {
             return self.close_button();
+        }
+        // News about the capital: a large picture with a red button that leads there, and the cross below it.
+        let red = |x| {
+            let (r, g, b) = self.colour(x, 803);
+            r > 170 && g < 110 && b < 110
+        };
+        if [200, 230, 310, 340].into_iter().all(red) {
+            if let Some(at) = self.close_button().filter(|(_, y)| (880..925).contains(y)) {
+                return Some(at);
+            }
         }
         if self.story_scene() {
             return Some((270, 880));
@@ -783,10 +794,13 @@ mod tests {
             assert_eq!(shot("fail_vm4-lined-up").unwrap().number((120, 24, 115, 28)), Some(14_940_000));
             assert_eq!(shot("fail_vm6-duel-result").unwrap().announcement(), Some((268, 811)));
             assert!(shot("fail_vm6-gather-dots").unwrap().find("Gather", (110, 430, 320, 200)).is_some());
+            assert!(shot("popup_duel_progress").unwrap().announcement().is_some_and(|(x, y)| (x - 270).abs() < 6 && (y - 853).abs() < 6));
             assert_eq!(shot("popup_story").unwrap().announcement(), Some((270, 880)));
             let near = |n: &str, (x, y): (i32, i32)| shot(n).unwrap().cross().is_some_and(|(a, b)| (a - x).abs() < 6 && (b - y).abs() < 6);
             assert!(near("popup_killing_spree", (462, 99)) && near("popup_deploy_heroes", (448, 328)));
-            assert!(shot("popup_capital_clash").unwrap().close_button().is_some());
+            for news in ["popup_capital_clash", "popup_president"] {
+                assert!(shot(news).unwrap().announcement().is_some_and(|(x, y)| (x - 273).abs() < 6 && (y - 902).abs() < 6), "{news}");
+            }
             for other in ["01_city", "26_world", "43_tyrant", "popup_killing_spree", "tyrant_go", "fail_vm6-duel-result"] {
                 assert!(!shot(other).unwrap().story_scene(), "{other}");
             }

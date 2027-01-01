@@ -1,6 +1,6 @@
 //! Everything the app can do in the game, one function per task. The rules they follow are in [`crate::actions`].
 
-use crate::actions::{Alarm, Game, HOME_TOGGLE, SETTLE};
+use crate::actions::{is_final, Alarm, Game, HOME_TOGGLE, SETTLE};
 use crate::base;
 use crate::marches;
 use crate::missions;
@@ -805,8 +805,15 @@ fn shield(g: &mut Game) -> Result<()> {
     if g.wants("buy") {
         // Without a list of what is in the bag nothing is bought: it may be there already.
         for hours in bag.as_ref().map_or(vec![], |b| shield::missing(now_ms(), g.state.shield_until, b)) {
-            if shop::buy_shield(g, hours)? {
-                *bag.get_or_insert_default().entry(shield::item(hours)).or_default() += 1;
+            match shop::buy_shield(g, hours) {
+                Ok(true) => *bag.get_or_insert_default().entry(shield::item(hours)).or_default() += 1,
+                Ok(false) => {}
+                // One that is in the bag can go up all the same.
+                Err(e) if !is_final(&e) && !g.s.dev.game_closed() => {
+                    g.s.check_cancelled()?;
+                    g.remark(format!("The {hours}-hour shield could not be bought: {e:#}"));
+                }
+                Err(e) => return Err(e),
             }
         }
     }
